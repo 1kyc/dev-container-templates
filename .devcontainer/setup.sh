@@ -137,7 +137,12 @@ fi
 # ---------------------------------------------------------------------------
 # 5. Guardrail health check.
 # ---------------------------------------------------------------------------
-HOOKS_DIR="$(git rev-parse --git-path hooks 2>/dev/null || true)"
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  HOOKS_DIR="$(git rev-parse --git-path hooks 2>/dev/null || true)"
+else
+  # Not a git repo (yet) — nothing to guard, and no reason to alarm anyone.
+  HOOKS_DIR=/usr/local/share/agentbox/hooks
+fi
 case "$HOOKS_DIR" in
   /usr/local/share/agentbox/hooks*) : ;;
   *)
