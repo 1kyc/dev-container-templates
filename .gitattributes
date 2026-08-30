@@ -1,0 +1,6 @@
+# Everything here is consumed by bash inside a Linux container. CRLF would break
+# it ("\r: command not found"), so normalise to LF regardless of the host's
+# core.autocrlf. (.devcontainer/ carries its own copy of this rule so the rule
+# travels with the template when it is copied into another repo.)
+* text=auto eol=lf
+*.ps1 text eol=crlf

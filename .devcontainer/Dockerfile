@@ -1,0 +1,58 @@
+# agentbox — a dev container built to run Claude Code and Codex in bypass mode.
+#
+# Node base image because Codex ships as an npm package. Claude Code comes from
+# its native installer. Both land under the unprivileged user's home so they can
+# self-update: this container has NO sudo (see runArgs in devcontainer.json), so
+# anything installed root-owned into /usr/local could never update itself.
+FROM node:24-bookworm
+
+# Everything an interactive agent session needs must be baked in HERE — the
+# running container drops all capabilities and sets no-new-privileges, so
+# apt-get (and sudo) are unavailable at runtime. To add a package, edit this
+# line and rebuild the container.
+# (node:24-bookworm already carries git/curl/ca-certificates; less and jq are
+# what git's pager and any JSON poking need.)
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      jq less \
+ && apt-get clean && rm -rf /var/lib/apt/lists/*
+
+# The guardrails (see guards/README in the repo README). Root-owned and outside
+# the workspace ON PURPOSE: an agent running as `node` cannot rewrite them,
+# unlike anything that lives in the mounted repo.
+COPY guards/ /usr/local/share/agentbox/
+RUN chmod 0755 /usr/local/share/agentbox/bin/* /usr/local/share/agentbox/hooks/* \
+ && chown -R root:root /usr/local/share/agentbox
+
+# Pre-create the directories that named volumes get mounted onto, owned by
+# `node`, so each fresh volume inherits that ownership on first init. There is
+# no sudo at runtime, so a missed chown here is unrecoverable without a rebuild.
+#   ~/.claude      Claude Code config, login, history   (CLAUDE_CONFIG_DIR)
+#   ~/.codex       Codex config, login, sessions        (CODEX_HOME)
+#   ~/.config/gh   the gh CLI's GitHub token
+#   /commandhistory  shell history that survives rebuilds
+RUN mkdir -p /home/node/.claude /home/node/.codex /home/node/.config/gh /commandhistory \
+ && chown -R node:node /home/node/.claude /home/node/.codex /home/node/.config /commandhistory
+
+USER node
+
+# npm's global prefix inside the user's home, so `npm install -g` (and therefore
+# updating Codex) works without root. ~/.local/bin is where the Claude installer
+# puts its binary. The agentbox bin dir goes FIRST so its `gh` shim shadows the
+# real gh — non-login shells never source ~/.profile, so PATH must be set here.
+ENV NPM_CONFIG_PREFIX=/home/node/.npm-global
+ENV PATH=/usr/local/share/agentbox/bin:/home/node/.npm-global/bin:/home/node/.local/bin:$PATH
+RUN mkdir -p /home/node/.npm-global
+
+# Claude Code, native installer. Downloaded then run (not `curl | bash`) so a
+# failed fetch fails the build instead of shipping an image without Claude.
+RUN curl -fsSL https://claude.ai/install.sh -o /tmp/install-claude.sh \
+ && bash /tmp/install-claude.sh \
+ && rm /tmp/install-claude.sh
+
+# Codex CLI. Rebuild the container to pick up a new release, or update in place
+# with `npm install -g @openai/codex@latest` (no sudo needed, see prefix above).
+RUN npm install -g @openai/codex@latest \
+ && npm cache clean --force
+
+CMD ["bash"]

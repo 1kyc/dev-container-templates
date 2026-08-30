@@ -1,0 +1,3 @@
+# Travels with the template. Every file in here is read by bash in a Linux
+# container, so it must be LF even when checked out on a Windows host.
+* text eol=lf
