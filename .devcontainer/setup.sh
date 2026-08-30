@@ -116,6 +116,58 @@ TOML
 fi
 
 # ---------------------------------------------------------------------------
+# 3b. Python environment, managed by uv.
+#
+#     The venv lives at UV_PROJECT_ENVIRONMENT (in the container's home, not the
+#     workspace) so it never collides with a .venv your host built for this same
+#     repo, and never crosses the bind mount.
+#
+#     This runs on every container start, but does real work only when a
+#     dependency file changed — a fingerprint keeps normal starts instant.
+# ---------------------------------------------------------------------------
+VENV="${UV_PROJECT_ENVIRONMENT:-$HOME/.venv}"
+DEPS_STAMP="$VENV/.agentbox-deps"
+DEP_FILES="pyproject.toml uv.lock requirements.txt requirements-dev.txt"
+
+deps_fingerprint() {
+  for f in $DEP_FILES; do
+    [ -f "$WORKSPACE/$f" ] && sha256sum "$WORKSPACE/$f"
+  done | sha256sum | cut -d' ' -f1
+}
+
+sync_python() {
+  if [ -f "$WORKSPACE/pyproject.toml" ]; then
+    say "[agentbox] uv sync (pyproject.toml)..."
+    ( cd "$WORKSPACE" && uv sync ) || return 1
+  elif [ -f "$WORKSPACE/requirements.txt" ]; then
+    say "[agentbox] uv pip install -r requirements.txt..."
+    uv venv "$VENV" >/dev/null || return 1
+    uv pip install --python "$VENV/bin/python" -r "$WORKSPACE/requirements.txt" || return 1
+    if [ -f "$WORKSPACE/requirements-dev.txt" ]; then
+      uv pip install --python "$VENV/bin/python" -r "$WORKSPACE/requirements-dev.txt" || return 1
+    fi
+  else
+    # No dependency file yet: still give the box a working interpreter, so
+    # `python` in a terminal is the managed one rather than Debian's.
+    [ -x "$VENV/bin/python" ] || uv venv "$VENV" >/dev/null || return 1
+  fi
+  deps_fingerprint > "$DEPS_STAMP"
+}
+
+if command -v uv >/dev/null 2>&1; then
+  if [ ! -x "$VENV/bin/python" ] \
+     || [ ! -f "$DEPS_STAMP" ] \
+     || [ "$(cat "$DEPS_STAMP" 2>/dev/null)" != "$(deps_fingerprint)" ]; then
+    if ! sync_python; then
+      warn ""
+      warn "  !! agentbox: python dependency sync FAILED. The venv is incomplete."
+      warn "     Fix the error above, then re-run: bash .devcontainer/setup.sh"
+      warn ""
+    fi
+  fi
+fi
+
+# ---------------------------------------------------------------------------
 # 4. Shell niceties. ~/.bashrc lives in the image, not a volume, so this is
 #    re-applied after every rebuild; the marker keeps it idempotent.
 # ---------------------------------------------------------------------------
@@ -131,13 +183,22 @@ PROMPT_COMMAND="history -a${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
 # and ~/.codex/config.toml); these just make it explicit at the call site.
 alias cc='claude --dangerously-skip-permissions'
 alias cx='codex --dangerously-bypass-approvals-and-sandbox'
+# Start every terminal in the project venv, so `python` and `pytest` are the
+# project's and not Debian's.
+[ -f "${UV_PROJECT_ENVIRONMENT:-$HOME/.venv}/bin/activate" ] \
+  && . "${UV_PROJECT_ENVIRONMENT:-$HOME/.venv}/bin/activate"
 RC
 fi
 
 # ---------------------------------------------------------------------------
 # 5. Guardrail health check.
 # ---------------------------------------------------------------------------
-HOOKS_DIR="$(git rev-parse --git-path hooks 2>/dev/null || true)"
+if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  HOOKS_DIR="$(git rev-parse --git-path hooks 2>/dev/null || true)"
+else
+  # Not a git repo (yet) — nothing to guard, and no reason to alarm anyone.
+  HOOKS_DIR=/usr/local/share/agentbox/hooks
+fi
 case "$HOOKS_DIR" in
   /usr/local/share/agentbox/hooks*) : ;;
   *)
@@ -193,6 +254,7 @@ if [ "$QUIET" = 0 ]; then
     github      $(gh api user -q .login 2>/dev/null || echo '?') (repo-scoped token)
     protected   ${AGENTBOX_PROTECTED_BRANCHES:-<none>}   (push blocked)
     merges      $merges
+    python      $("$VENV/bin/python" --version 2>/dev/null || echo 'not built') at $VENV
 
     agents      cc  = claude --dangerously-skip-permissions
                 cx  = codex --dangerously-bypass-approvals-and-sandbox

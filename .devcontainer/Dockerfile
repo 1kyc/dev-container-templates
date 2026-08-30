@@ -31,8 +31,11 @@ RUN chmod 0755 /usr/local/share/agentbox/bin/* /usr/local/share/agentbox/hooks/*
 #   ~/.codex       Codex config, login, sessions        (CODEX_HOME)
 #   ~/.config/gh   the gh CLI's GitHub token
 #   /commandhistory  shell history that survives rebuilds
-RUN mkdir -p /home/node/.claude /home/node/.codex /home/node/.config/gh /commandhistory \
- && chown -R node:node /home/node/.claude /home/node/.codex /home/node/.config /commandhistory
+#   ~/.cache/uv    uv's wheel/download cache
+RUN mkdir -p /home/node/.claude /home/node/.codex /home/node/.config/gh \
+             /home/node/.cache/uv /commandhistory \
+ && chown -R node:node /home/node/.claude /home/node/.codex /home/node/.config \
+                       /home/node/.cache /commandhistory
 
 USER node
 
@@ -54,5 +57,26 @@ RUN curl -fsSL https://claude.ai/install.sh -o /tmp/install-claude.sh \
 # with `npm install -g @openai/codex@latest` (no sudo needed, see prefix above).
 RUN npm install -g @openai/codex@latest \
  && npm cache clean --force
+
+# ---------------------------------------------------------------------------
+# Python, via uv: one tool for the interpreter, the virtualenv and the
+# dependencies. Installed into the user's home like everything else here, so it
+# needs no root and can update itself with `uv self update`.
+# ---------------------------------------------------------------------------
+ENV UV_INSTALL_DIR=/home/node/.local/bin
+ENV UV_PYTHON_INSTALL_DIR=/home/node/.local/share/uv/python
+# The uv cache is a named volume while the project lives on a bind mount, so uv
+# cannot hardlink between them; copying avoids a warning on every single sync.
+ENV UV_LINK_MODE=copy
+RUN curl -fsSL https://astral.sh/uv/install.sh -o /tmp/install-uv.sh \
+ && sh /tmp/install-uv.sh \
+ && rm /tmp/install-uv.sh
+
+# A uv-managed standalone interpreter, so the Debian system python is never
+# touched and the version is a one-line change. Override per repo without
+# editing this file:  "build": { "args": { "PYTHON_VERSION": "3.12" } }
+ARG PYTHON_VERSION=3.13
+ENV UV_PYTHON=${PYTHON_VERSION}
+RUN uv python install "$PYTHON_VERSION"
 
 CMD ["bash"]

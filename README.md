@@ -1,5 +1,9 @@
 # agentbox — dev container templates for agents in bypass mode
 
+> **You are on the `python` branch.** Everything below applies, plus
+> [Python](#python) — uv and a uv-managed Python 3.13. For the bare
+> Claude Code + Codex + git/GitHub box, use `main`.
+
 A minimal `.devcontainer/` you can drop into any repo so **Claude Code** and
 **Codex** can run in bypass mode (no per-action approvals) without you watching
 them. Both authenticate with your normal subscription — no API key, no billing
@@ -263,6 +267,49 @@ Nothing in `.devcontainer/` names a repo, a path or a machine: the container
 name and the four volume names all derive from the folder you open, so applying
 it to a second repo gives you a second, independent box with its own logins.
 
+## Python
+
+Only on this branch. Everything is [uv](https://docs.astral.sh/uv/): the
+interpreter, the venv and the dependencies. Nothing uses Debian's system Python,
+and nothing needs root — `uv self update` and `uv python install` both work in
+this sudo-less container.
+
+**The version** is a build arg, so you set it per repo without editing the
+`Dockerfile`:
+
+```jsonc
+// .devcontainer/devcontainer.json
+"build": {
+  "dockerfile": "Dockerfile",
+  "args": { "PYTHON_VERSION": "3.13" }
+}
+```
+
+Change it and rebuild the container. uv fetches a standalone build of that
+version; you are never held back by what the base image happens to ship.
+
+**The venv lives at `/home/node/.venv`**, not in the workspace
+(`UV_PROJECT_ENVIRONMENT`). That is deliberate: a `.venv` inside the repo would
+collide with one your host already built for the same folder, and it would be
+slow across a Windows bind mount. `uv run`, `uv sync`, the VS Code interpreter
+setting and every interactive terminal all point at it, so you rarely notice
+where it is.
+
+**Dependencies sync automatically** on create and on every container start, but
+only when something actually changed — `setup.sh` fingerprints the dependency
+files, so a normal start is instant. It handles:
+
+| Your repo has | What runs |
+|---|---|
+| `pyproject.toml` (+ `uv.lock`) | `uv sync` |
+| `requirements.txt` (+ optional `requirements-dev.txt`) | `uv venv` + `uv pip install -r …` |
+| neither, yet | an empty venv, so `python` still means the managed one |
+
+Force a re-sync any time with `bash .devcontainer/setup.sh`.
+
+The uv cache is a fifth named volume (`agentbox-<repo>-uvcache`), so a rebuild
+does not re-download every wheel.
+
 ## Configuration
 
 All of it is `containerEnv` in `.devcontainer/devcontainer.json`:
@@ -290,8 +337,8 @@ Other knobs:
 ```
 .devcontainer/
 ├── devcontainer.json   mounts, volumes, hardening, env, lifecycle
-├── Dockerfile          Node 24 + gh + Claude Code + Codex, all user-owned
-├── setup.sh            git config, gh identity, agent defaults, health checks
+├── Dockerfile          Node 24 + gh + Claude Code + Codex + uv, all user-owned
+├── setup.sh            git config, gh identity, agent defaults, venv sync
 ├── guards/
 │   ├── bin/gh          shim that blocks PR merges
 │   └── hooks/pre-push  hook that blocks pushes to protected branches
@@ -305,14 +352,15 @@ update themselves in a container with no sudo:
 ```bash
 claude update
 npm install -g @openai/codex@latest
+uv self update
 ```
 
 The guards live outside the workspace and are root-owned on purpose: an agent
 running as `node` cannot edit them, unlike anything inside the mounted repo.
 
-Four named volumes per repo keep config, memory and history across rebuilds:
+Five named volumes per repo keep config, memory and history across rebuilds:
 `…-claude` (`~/.claude`), `…-codex` (`~/.codex`), `…-gh` (`~/.config/gh`),
-`…-history` (shell history).
+`…-history` (shell history), `…-uvcache` (uv's download cache).
 
 ## Troubleshooting
 

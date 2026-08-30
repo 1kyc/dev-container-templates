@@ -13,10 +13,20 @@
   //   * No sudo: cap-drop=ALL + no-new-privileges. Add OS packages to the
   //     Dockerfile and rebuild.
   //
+  // This is the PYTHON variant: same box, plus uv and a uv-managed interpreter
+  // (see the PYTHON_VERSION build arg below).
+  //
   // Nothing in this file is machine-specific, so it can be copied into any repo
   // as-is: the volume names derive from the folder you open.
   "name": "agentbox-${localWorkspaceFolderBasename}",
-  "build": { "dockerfile": "Dockerfile" },
+  "build": {
+    "dockerfile": "Dockerfile",
+    "args": {
+      // The Python this container runs. uv installs a standalone build of it;
+      // nothing here touches the Debian system python.
+      "PYTHON_VERSION": "3.13"
+    }
+  },
 
   "features": {
     // Provides `gh` at /usr/local/bin/gh. The guards/bin/gh shim sits ahead of
@@ -38,7 +48,9 @@
     "source=agentbox-${localWorkspaceFolderBasename}-claude,target=/home/node/.claude,type=volume",
     "source=agentbox-${localWorkspaceFolderBasename}-codex,target=/home/node/.codex,type=volume",
     "source=agentbox-${localWorkspaceFolderBasename}-gh,target=/home/node/.config/gh,type=volume",
-    "source=agentbox-${localWorkspaceFolderBasename}-history,target=/commandhistory,type=volume"
+    "source=agentbox-${localWorkspaceFolderBasename}-history,target=/commandhistory,type=volume",
+    // uv's download cache, so a rebuild does not re-fetch every wheel.
+    "source=agentbox-${localWorkspaceFolderBasename}-uvcache,target=/home/node/.cache/uv,type=volume"
   ],
 
   "containerEnv": {
@@ -48,6 +60,11 @@
     "CLAUDE_CONFIG_DIR": "/home/node/.claude",
     "CODEX_HOME": "/home/node/.codex",
     "HISTFILE": "/commandhistory/.bash_history",
+
+    // The project venv lives in the container's home, NOT in the workspace, so
+    // it cannot collide with a .venv your host already built for this repo and
+    // it never crosses the bind mount. uv, `uv run` and setup.sh all honour it.
+    "UV_PROJECT_ENVIRONMENT": "/home/node/.venv",
 
     // ---- guardrail configuration (see guards/) ----------------------------
     // Branches the pre-push hook refuses to push to. Space separated; set to ""
@@ -96,7 +113,19 @@
 
   "customizations": {
     "vscode": {
-      "extensions": ["anthropic.claude-code"]
+      "extensions": [
+        "anthropic.claude-code",
+        "ms-python.python",
+        "ms-python.vscode-pylance",
+        "charliermarsh.ruff"
+      ],
+      "settings": {
+        // Matches UV_PROJECT_ENVIRONMENT above.
+        "python.defaultInterpreterPath": "/home/node/.venv/bin/python",
+        // setup.sh already activates the venv in every interactive shell; let
+        // the extension not do it a second time.
+        "python.terminal.activateEnvInCurrentTerminal": false
+      }
     }
   },
 
