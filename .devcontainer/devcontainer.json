@@ -3,8 +3,11 @@
   // against ONE repository. See the README for the full picture; the short
   // version is:
   //
-  //   * Only this repo is mounted. No host home, no ~/.ssh, no host
-  //     ~/.gitconfig, no other checkout, no docker socket.
+  //   * Only this repo is mounted. No host home, no other checkout, no docker
+  //     socket. NOTE: your EDITOR can still hand host credentials to this
+  //     container — VS Code copies your ~/.gitconfig, bridges your git
+  //     credential store and forwards your SSH agent BY DEFAULT. The README
+  //     section "Host settings you must set" is not optional reading.
   //   * GitHub access comes from a fine-grained token scoped to this repo
   //     alone, pasted into `gh` once and kept in a named volume. That scoping
   //     is enforced by GitHub, and it is the load-bearing part of the setup.
@@ -16,7 +19,16 @@
   // Nothing in this file is machine-specific, so it can be copied into any repo
   // as-is: the volume names derive from the folder you open.
   "name": "agentbox-${localWorkspaceFolderBasename}",
-  "build": { "dockerfile": "Dockerfile" },
+  "build": {
+    "dockerfile": "Dockerfile",
+    // This image is rolling-latest: a rebuild installs whatever Claude Code and
+    // Codex are current that day. Pin exact versions here for a reproducible
+    // rebuild (e.g. "CLAUDE_VERSION": "2.1.251", "CODEX_VERSION": "0.151.0").
+    "args": {
+      "CLAUDE_VERSION": "stable",
+      "CODEX_VERSION": "latest"
+    }
+  },
 
   "features": {
     // Provides `gh` at /usr/local/bin/gh. The guards/bin/gh shim sits ahead of
@@ -32,13 +44,20 @@
   "mounts": [
     // Per-repo named volumes, so logins, settings, memory and session history
     // survive rebuilds without being shared with your other agentboxes.
-    // (Want one login for every repo? Replace the ${localWorkspaceFolderBasename}
-    // part with a fixed word — the trade-off is that each box then sees every
-    // other project's agent history.)
-    "source=agentbox-${localWorkspaceFolderBasename}-claude,target=/home/node/.claude,type=volume",
-    "source=agentbox-${localWorkspaceFolderBasename}-codex,target=/home/node/.codex,type=volume",
-    "source=agentbox-${localWorkspaceFolderBasename}-gh,target=/home/node/.config/gh,type=volume",
-    "source=agentbox-${localWorkspaceFolderBasename}-history,target=/commandhistory,type=volume"
+    //
+    // ${devcontainerId} is what makes them per-REPO rather than per-FOLDER-NAME.
+    // The basename alone is not unique: work/company-a/api and work/company-b/api
+    // would land on the same volumes, and the second box would inherit the
+    // first one's GitHub token and agent history — quietly undoing the "only
+    // this repo" guarantee. The id is stable across rebuilds; the basename is
+    // kept only so `docker volume ls` stays readable.
+    //
+    // (Want one login for every repo? Drop the ${devcontainerId} part — the
+    // trade-off is that every box then shares one token and one history.)
+    "source=agentbox-${localWorkspaceFolderBasename}-${devcontainerId}-claude,target=/home/node/.claude,type=volume",
+    "source=agentbox-${localWorkspaceFolderBasename}-${devcontainerId}-codex,target=/home/node/.codex,type=volume",
+    "source=agentbox-${localWorkspaceFolderBasename}-${devcontainerId}-gh,target=/home/node/.config/gh,type=volume",
+    "source=agentbox-${localWorkspaceFolderBasename}-${devcontainerId}-history,target=/commandhistory,type=volume"
   ],
 
   "containerEnv": {
@@ -56,18 +75,47 @@
     // Set to "1" to let `gh pr merge` through. You can also allow a single
     // command without editing this file:  AGENTBOX_ALLOW_MERGE=1 gh pr merge 12
     "AGENTBOX_ALLOW_MERGE": "0",
-    // Installs the pre-push hook for every repo in the container. Done through
-    // git's environment-variable config rather than ~/.gitconfig so that a
-    // repo-local core.hooksPath (husky and friends) cannot quietly displace it.
-    // If your repo DOES use husky, drop these three lines — see the README.
-    "GIT_CONFIG_COUNT": "1",
+    // ---- git config that must not be overridable ---------------------------
+    // Git reads GIT_CONFIG_KEY_n/VALUE_n AFTER every config file, so these beat
+    // the system config, the container's ~/.gitconfig (which your editor may
+    // have overwritten with a copy of your host's) and the repo's own
+    // .git/config. Everything here depends on that.
+    "GIT_CONFIG_COUNT": "3",
+
+    // 0: the pre-push guard, installed for every repo in the container. Via env
+    //    rather than ~/.gitconfig so a repo-local core.hooksPath (husky and
+    //    friends) cannot quietly displace it. Needs your repo's own hooks
+    //    instead? Point VALUE_0 at them — but do NOT delete the block, 1 and 2
+    //    are what keep host credentials out.
     "GIT_CONFIG_KEY_0": "core.hooksPath",
-    "GIT_CONFIG_VALUE_0": "/usr/local/share/agentbox/hooks"
+    "GIT_CONFIG_VALUE_0": "/usr/local/share/agentbox/hooks",
+
+    // 1: an empty credential.helper resets the helper list, discarding anything
+    //    inherited from earlier config — including the bridge to your HOST's
+    //    credential store that VS Code installs by default. Without this, the
+    //    agent can ask your host for credentials to any repo you have ever
+    //    pushed to.
+    "GIT_CONFIG_KEY_1": "credential.helper",
+    "GIT_CONFIG_VALUE_1": "",
+    // 2: ...and then the only helper this container is allowed: the repo-scoped
+    //    token in gh. (`gh auth setup-git` also writes a helper into
+    //    ~/.gitconfig, which survives as a fallback if this block is removed.)
+    "GIT_CONFIG_KEY_2": "credential.helper",
+    "GIT_CONFIG_VALUE_2": "!gh auth git-credential"
 
     // Commit identity defaults to the GitHub account the token belongs to.
     // Uncomment to pin it instead:
     // "AGENTBOX_GIT_NAME": "1kyc",
     // "AGENTBOX_GIT_EMAIL": "you@example.com"
+  },
+
+  // Applied by the editor to the processes it starts in here, which is where an
+  // agent actually runs. VS Code forwards your host SSH agent into the
+  // container whenever one is running, and an agent socket is a key to every
+  // host you can ssh to. Emptying it breaks that link. setup.sh also unsets it
+  // in ~/.bashrc, and warns if it ever arrives set.
+  "remoteEnv": {
+    "SSH_AUTH_SOCK": ""
   },
 
   // Hardening. This is also what removes sudo, which is why the Dockerfile

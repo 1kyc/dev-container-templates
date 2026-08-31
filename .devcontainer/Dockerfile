@@ -39,20 +39,44 @@ USER node
 # npm's global prefix inside the user's home, so `npm install -g` (and therefore
 # updating Codex) works without root. ~/.local/bin is where the Claude installer
 # puts its binary. The agentbox bin dir goes FIRST so its `gh` shim shadows the
-# real gh — non-login shells never source ~/.profile, so PATH must be set here.
+# real gh.
 ENV NPM_CONFIG_PREFIX=/home/node/.npm-global
 ENV PATH=/usr/local/share/agentbox/bin:/home/node/.npm-global/bin:/home/node/.local/bin:$PATH
+
+# ENV alone is not enough: a LOGIN shell (`bash -l`, ssh, some task runners)
+# sources /etc/profile, which overwrites PATH with a fixed default — dropping
+# the npm prefix and, worse, the guard dir, so `bash -lc 'gh pr merge …'` would
+# reach the real gh and walk straight past the shim. /etc/profile.d runs after
+# that reset, so this puts the entries back. Root-owned, like the guards.
+USER root
+RUN printf '%s\n' \
+      '# agentbox: restore PATH after /etc/profile resets it for login shells.' \
+      'PATH="/usr/local/share/agentbox/bin:/home/node/.npm-global/bin:/home/node/.local/bin:$PATH"' \
+      'export PATH' \
+      > /etc/profile.d/10-agentbox-path.sh \
+ && chmod 0644 /etc/profile.d/10-agentbox-path.sh
+USER node
+
 RUN mkdir -p /home/node/.npm-global
 
 # Claude Code, native installer. Downloaded then run (not `curl | bash`) so a
 # failed fetch fails the build instead of shipping an image without Claude.
+# The installer verifies the binary it downloads against a published sha256.
+#
+# CLAUDE_VERSION / CODEX_VERSION default to the current release: this image is
+# rolling-latest by design, so a rebuild months from now installs whatever is
+# current, not what you have today. For a reproducible rebuild, pass exact
+# versions:  "build": { "args": { "CLAUDE_VERSION": "2.1.251",
+#                                 "CODEX_VERSION": "0.151.0" } }
+ARG CLAUDE_VERSION=stable
 RUN curl -fsSL https://claude.ai/install.sh -o /tmp/install-claude.sh \
- && bash /tmp/install-claude.sh \
+ && bash /tmp/install-claude.sh "$CLAUDE_VERSION" \
  && rm /tmp/install-claude.sh
 
-# Codex CLI. Rebuild the container to pick up a new release, or update in place
-# with `npm install -g @openai/codex@latest` (no sudo needed, see prefix above).
-RUN npm install -g @openai/codex@latest \
+# Codex CLI. Rebuild to pick up a new release, or update in place with
+# `npm install -g @openai/codex@latest` (no sudo needed, see prefix above).
+ARG CODEX_VERSION=latest
+RUN npm install -g "@openai/codex@${CODEX_VERSION}" \
  && npm cache clean --force
 
 CMD ["bash"]
