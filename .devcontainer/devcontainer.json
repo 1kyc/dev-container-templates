@@ -31,8 +31,10 @@
   },
 
   "features": {
-    // Provides `gh` at /usr/local/bin/gh. The guards/bin/gh shim sits ahead of
-    // it on PATH and forwards everything except merge commands.
+    // Provides `gh` (currently at /usr/bin/gh, but the feature is free to move
+    // it). The guards/bin/gh shim sits ahead of it on PATH and forwards
+    // everything except merge commands; it finds the real one by scanning PATH
+    // rather than by hardcoding a location, precisely so this can move.
     "ghcr.io/devcontainers/features/github-cli:1": {}
   },
 
