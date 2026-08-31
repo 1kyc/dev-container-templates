@@ -10,9 +10,14 @@ them. Both authenticate with your normal subscription — no API key, no billing
 surprise.
 
 The container is scoped to **one repository**: it mounts that repo and nothing
-else, and its GitHub token is limited to that repo alone. Inside it the agents
-can commit, pull, push a branch and open a PR. They cannot reach your other
-repos, and they will not push to `main` or merge a PR.
+else, and its GitHub token is one you scope to that repo alone. Inside it the
+agents can commit, pull, push a branch and open a PR. They cannot reach your
+other repos, and they will not push to `main` or merge a PR.
+
+Two things carry that weight and neither is in this repo: the **scope you give
+the token**, and **six VS Code settings on your host** that stop your editor
+handing the container your own credentials. Both are one-time, and both are
+below.
 
 ```
 this repo                      any repo of yours
@@ -41,9 +46,9 @@ The guarantees come in two tiers, and only the first tier is enforcement.
 
 | Guarantee | How |
 |---|---|
-| No access to your other repos | Only the repo folder you opened is mounted. No host home, no `~/.ssh`, no host `~/.gitconfig`, no other checkout, no Docker socket. |
-| No access to your other repos *on GitHub* | The container's only credential is a **fine-grained token scoped to this one repository**. GitHub enforces that scope; the token is useless against anything else. |
-| No host credentials at all | Nothing from your host is mounted. The container has its own Claude login, its own Codex login and its own GitHub token, all in named volumes. |
+| No access to your other repos *on disk* | Only the repo folder you opened is mounted. No host home, no `~/.ssh`, no other checkout, no Docker socket. Mounts only, though — your editor is a separate channel, see [below](#the-editor-is-a-hole-in-all-of-this). |
+| No access to your other repos *on GitHub* | The container's only credential is a **fine-grained token, scoped when you create it**. GitHub enforces whatever scope you granted; grant one repo and the token is useless against anything else. `setup.sh` reports how many repos it can actually reach. |
+| Per-repo isolation between agentboxes | Volume names include `${devcontainerId}`, which is unique per repo *path*. Two different repos that happen to share a folder name do not share a token or a history. |
 | No root, no host escape surface | `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--pids-limit`, default seccomp, no privileged Docker. Also means **no sudo** — packages go in the `Dockerfile`. |
 | Your uncommitted host work elsewhere | Untouchable; it isn't mounted. |
 
@@ -59,6 +64,30 @@ GitHub — see [Make `main` protection real](#make-main-protection-real). That i
 the only version of this rule that a process inside the container cannot talk
 its way around.
 
+### The editor is a hole in all of this
+
+Mounts are not the only way host credentials get in. **With its default
+settings, the VS Code Dev Containers extension hands your host's credentials to
+the container**, and no amount of care in `devcontainer.json` changes a host
+setting. Verified against extension 0.466.0:
+
+| Setting | Ships as | What it does |
+|---|---|---|
+| `dev.containers.copyGitConfig` | `true` | copies your host `~/.gitconfig` in |
+| `dev.containers.gitCredentialHelperConfigLocation` | `"global"` | installs a helper that bridges to **your host's credential store** — every repo you have ever pushed to |
+| `dev.containers.dockerCredentialHelper` | `true` | copies your registry credentials in |
+| `dev.containers.forwardWSLServices` | `true` | |
+| `dev.containers.mountWaylandSocket` | `true` | (Linux hosts) |
+
+It also forwards your **SSH agent** whenever one is running on the host — an
+agent socket is a key to every host you can `ssh` to.
+
+So [Host settings you must set](#host-settings-you-must-set) is a required step,
+not a tip. The container does what it can on its own — it resets git's credential
+helper chain so the bridge is ignored, empties `SSH_AUTH_SOCK`, deletes copied
+Docker credentials, and `setup.sh` warns loudly about anything it finds — but
+those are backstops for a host you configured correctly, not a substitute.
+
 ### Not covered — read this bit
 
 - **The container is not secret-free.** It holds its own Claude, Codex and
@@ -72,10 +101,15 @@ its way around.
   registry. That means source can leave, and under Docker Desktop the container
   can reach `host.docker.internal` — including a stack running on your host.
   Real network control needs an egress proxy or a VM, not a flag in a JSON file.
-- **Supply chain.** `npm install`, and on the `python` branch `uv sync`, run
-  package-controlled code with network access. The base image and installers are
-  tag-pinned, not digest-pinned. That is a reason the box is disposable, not a
-  reason to trust it.
+- **Supply chain, and the image is rolling-latest.** `npm install`, and on the
+  `python` branch `uv sync`, run package-controlled code with network access.
+  The base image is tag-pinned, but the agents are not: the build runs the
+  current Claude installer and installs `@openai/codex@latest`, so a rebuild in
+  three months installs whatever is current then, not what you have today. Pin
+  both with the `CLAUDE_VERSION` / `CODEX_VERSION` build args in
+  `devcontainer.json` if you need a reproducible rebuild. (The Claude installer
+  does check the binary it downloads against a published sha256.) This is a
+  reason the box is disposable, not a reason to trust it.
 
 The design goal is **disposability**: everything an agent can damage from in
 here is either recoverable through git or belongs to this one repo.
@@ -97,14 +131,44 @@ are faked. This template is line-ending safe either way: `.devcontainer/` ships
 its own `.gitattributes` forcing LF, so `core.autocrlf=true` cannot break the
 scripts.
 
+### Host settings you must set
+
+Do this **once per machine, before the first container**. These are VS Code
+settings, so they live on your host and nothing in `.devcontainer/` can set them
+for you. Without them the extension hands the agent your host's git credentials
+(see [The editor is a hole in all of this](#the-editor-is-a-hole-in-all-of-this)).
+
+Open `settings.json` (**Preferences: Open User Settings (JSON)**) and add:
+
+```jsonc
+"dev.containers.copyGitConfig": false,
+"dev.containers.gitCredentialHelperConfigLocation": "none",
+"dev.containers.dockerCredentialHelper": false,
+"dev.containers.forwardWSLServices": false,
+"dev.containers.mountWaylandSocket": false,
+"dev.containers.githubCLILoginWithToken": false
+```
+
+The last one is already the default; it is here so the whole set can be pasted
+and audited as one block. If you use dev containers for other work where the
+credential bridge is convenient, set these in the **workspace** settings of the
+repos you run agents in instead of user-wide.
+
+They cost you nothing here: this container has its own GitHub token, and
+`setup.sh` sets your commit identity from it.
+
+The `devcontainer` CLI does none of this bridging, so if you drive the container
+from the terminal only, these settings are moot.
+
 **Steps**
 
 1. Copy `.devcontainer/` into your repo
    ([how](#applying-it-to-a-repo)).
-2. Create the [GitHub token](#the-github-token) for that repo.
-3. Open the repo in VS Code → **Dev Containers: Reopen in Container**.
+2. Apply the [host settings](#host-settings-you-must-set) above, once per machine.
+3. Create the [GitHub token](#the-github-token) for that repo.
+4. Open the repo in VS Code → **Dev Containers: Reopen in Container**.
    First build takes a few minutes.
-4. In the container terminal, three one-time logins:
+5. In the container terminal, three one-time logins:
 
    ```bash
    gh auth login --hostname github.com --git-protocol https
@@ -112,11 +176,12 @@ scripts.
    bash .devcontainer/setup.sh     # picks up your commit identity from the token
 
    claude                          # then /login  (browser, subscription)
-   codex login                     # opens a browser, subscription
+   codex login                     # browser, subscription; --device-auth if port 1455
+                                   # cannot reach your browser
    ```
 
    All three persist in named volumes and survive rebuilds.
-5. Work:
+6. Work:
 
    ```bash
    cc          # claude --dangerously-skip-permissions
@@ -155,7 +220,7 @@ Create it at
 | Workflows | Read and write — **only** if the agent should be able to change `.github/workflows/**`; GitHub rejects those pushes otherwise |
 | Expiration | 30–90 days. Re-run `gh auth login` when it lapses. |
 
-Then paste it into `gh` inside the container (step 4 above). `setup.sh` runs
+Then paste it into `gh` inside the container (step 5 above). `setup.sh` runs
 `gh auth setup-git`, so plain `git push` uses the same token.
 
 Note that "Pull requests: write" is also what lets a token merge, and "Contents:
@@ -173,8 +238,9 @@ user.email  = <id>+<login>@users.noreply.github.com
 ```
 
 so commits are attributed to you on GitHub. To pin something else, uncomment
-`AGENTBOX_GIT_NAME` / `AGENTBOX_GIT_EMAIL` in `devcontainer.json`. Your host
-`~/.gitconfig` is deliberately not mounted, so none of this touches your machine.
+`AGENTBOX_GIT_NAME` / `AGENTBOX_GIT_EMAIL` in `devcontainer.json`. This is written
+to the container's own global config, never to your host or to the repo's
+`.git/config`, so none of it follows you out of the box.
 
 ### Make `main` protection real
 
@@ -210,9 +276,10 @@ you, so no GitHub-side rule can distinguish "you merging" from "your agent
 merging". Requiring an approving review would block both, since you cannot
 approve your own PR.
 
-Repository rulesets are available on public repos on every plan; **private**
-repos need GitHub Team or Enterprise. If the call returns 403 on a private repo,
-that is why, and the `pre-push` guardrail is what you have.
+Rulesets are free on public repos. On a **private** repo they depend on your
+plan, and GitHub's own docs are vague about exactly which tiers qualify — so
+just run the command. A 403 means your plan does not include it, and the
+`pre-push` guardrail is what you have.
 
 ## Daily use
 
@@ -264,8 +331,9 @@ cp -a /tmp/agentbox/.devcontainer ~/dev/my-project/
 ```
 
 Nothing in `.devcontainer/` names a repo, a path or a machine: the container
-name and the four volume names all derive from the folder you open, so applying
-it to a second repo gives you a second, independent box with its own logins.
+name and the volume names derive from the folder you open and from
+`${devcontainerId}`, so applying it to a second repo gives you a second,
+independent box with its own logins — even if both folders are called `api`.
 
 ## Python
 
@@ -301,9 +369,15 @@ files, so a normal start is instant. It handles:
 
 | Your repo has | What runs |
 |---|---|
-| `pyproject.toml` (+ `uv.lock`) | `uv sync` |
-| `requirements.txt` (+ optional `requirements-dev.txt`) | `uv venv` + `uv pip install -r …` |
+| `pyproject.toml` (+ `uv.lock`) | `uv sync` — an exact sync, so dropped packages go away |
+| `requirements.txt` (+ optional `requirements-dev.txt`) | the venv is **rebuilt** from scratch, then `uv pip install -r …` |
 | neither, yet | an empty venv, so `python` still means the managed one |
+
+The rebuild on the `requirements.txt` path is deliberate: `uv pip install -r`
+only adds and upgrades, so a package you *delete* from the file would linger and
+the environment would quietly stop matching the file it claims to match. The
+venv is disposable and the cache volume means nothing is re-downloaded, so
+rebuilding is the cheaper mistake.
 
 Force a re-sync any time with `bash .devcontainer/setup.sh`.
 
@@ -319,7 +393,7 @@ All of it is `containerEnv` in `.devcontainer/devcontainer.json`:
 | `AGENTBOX_PROTECTED_BRANCHES` | `main master` | Branches `pre-push` refuses. Space separated; `""` disables the hook. |
 | `AGENTBOX_ALLOW_MERGE` | `0` | `1` lets `gh pr merge` through. Also works per-command: `AGENTBOX_ALLOW_MERGE=1 gh pr merge 12`. |
 | `AGENTBOX_GIT_NAME` / `AGENTBOX_GIT_EMAIL` | unset | Pin the commit identity instead of deriving it from the token's account. |
-| `GIT_CONFIG_COUNT` / `KEY_0` / `VALUE_0` | sets `core.hooksPath` | Delete these three lines to disable the hook mechanism entirely — needed if the repo uses **husky**, whose hooks are otherwise bypassed. `setup.sh` warns when the guard is not active. |
+| `GIT_CONFIG_COUNT` / `KEY_n` / `VALUE_n` | `core.hooksPath` + a credential-helper reset | Git reads these *after* every config file, so they beat the system config, a host `~/.gitconfig` your editor copied in, and the repo's own `.git/config`. Index 0 is the push guard; 1 and 2 reset the credential chain and leave only gh's repo-scoped token. **Do not delete the block** — if the repo uses **husky**, point `VALUE_0` at its hooks dir instead (you lose the push guard; `setup.sh` warns when it is not active). |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | volume paths | Keep every agent file inside the persistent volumes. Don't change without changing the mounts. |
 
 Other knobs:
@@ -360,7 +434,11 @@ running as `node` cannot edit them, unlike anything inside the mounted repo.
 
 Five named volumes per repo keep config, memory and history across rebuilds:
 `…-claude` (`~/.claude`), `…-codex` (`~/.codex`), `…-gh` (`~/.config/gh`),
-`…-history` (shell history), `…-uvcache` (uv's download cache).
+`…-history` (shell history), `…-uvcache` (uv's download cache). Their names are
+`agentbox-<folder>-<devcontainerId>-<what>`: the folder name alone would let two
+different repos with the same basename share one GitHub token, so the id — which
+is unique per repo path and stable across rebuilds — is what actually keeps them
+apart. `docker volume ls | grep agentbox` finds them.
 
 ## Troubleshooting
 
@@ -377,12 +455,15 @@ from an earlier image. Remove it and rebuild:
 `docker volume rm agentbox-<repo>-claude`.
 
 **`setup.sh` says the pre-push guard is not active.** Something set a
-repo-local `core.hooksPath` — usually husky. Either drop the `GIT_CONFIG_*`
-lines and accept the guardrail loss, or add the ruleset above.
+repo-local `core.hooksPath` — usually husky. Point `GIT_CONFIG_VALUE_0` at that
+hooks dir and accept the guardrail loss, or add the ruleset above. Do not delete
+the `GIT_CONFIG_*` block: indices 1 and 2 are what keep host credentials out.
 
-**`codex login` never completes.** It needs port 1455 forwarded back to your
-browser. It is in `forwardPorts`; check the VS Code Ports panel. Failing that,
-`codex login --api-key …` works but bills the API instead of your subscription.
+**`codex login` never completes.** It redirects to a local server on port 1455.
+That port is in `forwardPorts`; check the VS Code Ports panel. If your browser
+still cannot reach it, `codex login --device-auth` completes the same
+subscription login without the callback. (`printenv OPENAI_API_KEY | codex login
+--with-api-key` also works, but bills the API instead of your subscription.)
 
 **`git push` asks for a username and password.** `gh` is not logged in, or
 `gh auth setup-git` did not run. Re-run `bash .devcontainer/setup.sh`.
