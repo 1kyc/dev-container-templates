@@ -42,6 +42,11 @@
     // it). The guards/bin/gh shim sits ahead of it on PATH and forwards
     // everything except merge commands; it finds the real one by scanning PATH
     // rather than by hardcoding a location, precisely so this can move.
+    //
+    // ":1" floats within major version 1, so devcontainer-lock.json next to this
+    // file pins the exact digest that gets installed — otherwise this would be
+    // the one piece of the image with no version control at all. Refresh it
+    // deliberately with:  devcontainer upgrade --workspace-folder .
     "ghcr.io/devcontainers/features/github-cli:1": {}
   },
 
@@ -91,6 +96,18 @@
     // Set to "1" to let `gh pr merge` through. You can also allow a single
     // command without editing this file:  AGENTBOX_ALLOW_MERGE=1 gh pr merge 12
     "AGENTBOX_ALLOW_MERGE": "0",
+
+    // setup.sh REFUSES to finish when the gh token is broader than this repo (a
+    // classic or OAuth token, or a fine-grained one that reaches several repos),
+    // because that scope is the boundary everything else here rests on. Set this
+    // to "1" if a wider token is deliberate.
+    // "AGENTBOX_ALLOW_BROAD_TOKEN": "1",
+
+    // Commit identity defaults to the GitHub account the token belongs to.
+    // Uncomment to pin it instead:
+    // "AGENTBOX_GIT_NAME": "1kyc",
+    // "AGENTBOX_GIT_EMAIL": "you@example.com",
+
     // ---- git config that must not be overridable ---------------------------
     // Git reads GIT_CONFIG_KEY_n/VALUE_n AFTER every config file, so these beat
     // the system config, the container's ~/.gitconfig (which your editor may
@@ -118,11 +135,6 @@
     //    ~/.gitconfig, which survives as a fallback if this block is removed.)
     "GIT_CONFIG_KEY_2": "credential.helper",
     "GIT_CONFIG_VALUE_2": "!gh auth git-credential"
-
-    // Commit identity defaults to the GitHub account the token belongs to.
-    // Uncomment to pin it instead:
-    // "AGENTBOX_GIT_NAME": "1kyc",
-    // "AGENTBOX_GIT_EMAIL": "you@example.com"
   },
 
   // Applied by the editor to the processes it starts in here, which is where an
@@ -157,6 +169,11 @@
   // Idempotent and near-silent; re-applies git config after a restart and is
   // the thing to re-run by hand once you have logged in to gh.
   "postStartCommand": "bash .devcontainer/setup.sh --quiet",
+  // Attach time is the ONLY moment the editor's forwarded SSH agent socket
+  // exists — create and start both run before the window attaches — so the
+  // check for it has to live here. It deletes the socket and fails loudly if it
+  // cannot. See the README: the durable fix is stopping the agent on the host.
+  "postAttachCommand": "bash .devcontainer/setup.sh --audit",
 
   "customizations": {
     "vscode": {

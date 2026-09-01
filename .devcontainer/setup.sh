@@ -1,29 +1,175 @@
 #!/usr/bin/env bash
-# agentbox setup — runs on container create (and, quietly, on every start).
+# agentbox setup — runs on container create, start and attach.
 #
 # None of it needs root: the container runs with cap-drop=ALL +
 # no-new-privileges, so sudo is unavailable by design.
 #
-#   setup.sh            full run, prints a summary
-#   setup.sh --quiet    same work, only speaks up when something needs you
+#   setup.sh            full run, prints a summary        (postCreateCommand)
+#   setup.sh --quiet    same work, speaks up only when needed (postStartCommand)
+#   setup.sh --audit    host-bleed and guard checks only  (postAttachCommand)
 #
 # Re-run it by hand after logging in to gh, to pick up your commit identity:
 #   bash .devcontainer/setup.sh
 #
-# Steps the isolation depends on run through must(): if one fails, the script
-# exits non-zero and the container's lifecycle command fails with it, rather
-# than reporting "agentbox ready" over a half-configured box. Advisory checks
-# are allowed to fail quietly.
+# It FAILS rather than warns when the isolation this box promises is not
+# actually in place: a step that must work runs through must(), and a GitHub
+# token that reaches more than this repo stops the run entirely (override with
+# AGENTBOX_ALLOW_BROAD_TOKEN=1). Advisory checks are allowed to fail quietly.
+# A failure here fails the container's lifecycle command, which is the point —
+# better a container that will not come up than one that quietly reports
+# "agentbox ready" while an agent has your whole account.
 set -uo pipefail
 
+MODE=full
+case "${1:-}" in
+  --quiet) MODE=quiet ;;
+  --audit) MODE=audit ;;
+esac
 QUIET=0
-[ "${1:-}" = "--quiet" ] && QUIET=1
+[ "$MODE" = full ] || QUIET=1
+
 say()  { [ "$QUIET" = 1 ] || printf '%s\n' "$*"; }
 warn() { printf '%s\n' "$*" >&2; }
 die()  { warn ""; warn "  xx agentbox: $*"; warn ""; exit 1; }
 must() { "$@" || die "required setup step failed: $*"; }
 
 WORKSPACE="$(pwd)"
+
+# ---------------------------------------------------------------------------
+# Checks that run in every mode.
+# ---------------------------------------------------------------------------
+
+# Keep the host out.
+#
+# With its DEFAULT settings the VS Code Dev Containers extension copies your
+# host ~/.gitconfig in, installs a credential helper that bridges to your host's
+# credential store, copies your Docker registry credentials, and forwards your
+# SSH agent when one is running. Every one of those hands the agent reach far
+# beyond this repo.
+#
+# devcontainer.json neutralises the credential bridge declaratively (the
+# GIT_CONFIG_* block). The real fix is host-side — README, "Host settings you
+# must set". This removes what it can and is loud about the rest, because a
+# silent leak is the whole problem.
+#
+# Returns non-zero only when something dangerous is still in place afterwards.
+check_host_bleed() {
+  local leaks=0 unfixed=0
+
+  # Nothing in this container uses Docker, so copied registry credentials are
+  # pure risk. This file is in the container's own filesystem; deleting it
+  # touches nothing on your host.
+  if [ -s "$HOME/.docker/config.json" ] \
+     && grep -q '"auths"' "$HOME/.docker/config.json" 2>/dev/null; then
+    rm -f "$HOME/.docker/config.json"
+    leaks=1
+    warn ""
+    warn "  !! agentbox: deleted host Docker registry credentials that the editor"
+    warn "     copied in. Set \"dev.containers.dockerCredentialHelper\": false."
+  fi
+
+  # Any credential helper that is not ours points somewhere we do not control.
+  # (The second grep drops entries with an EMPTY value — those are chain resets,
+  # which is exactly what we want to see. Note git prints an empty value as the
+  # key followed by a trailing space, hence [[:space:]]*$ rather than $.)
+  local foreign
+  foreign="$(git config --show-origin --get-regexp '^credential\..*helper$' 2>/dev/null \
+             | grep -v 'gh auth git-credential' \
+             | grep -vE 'credential\.[^[:space:]]*helper[[:space:]]*$' \
+             || true)"
+  if [ -n "$foreign" ]; then
+    leaks=1
+    warn ""
+    warn "  !! agentbox: a git credential helper other than gh's is configured:"
+    printf '%s\n' "$foreign" | sed 's/^/       /' >&2
+    warn "     That is usually the editor's bridge to your HOST credential store,"
+    warn "     which reaches every repo you have ever pushed to. The GIT_CONFIG_*"
+    warn "     block in devcontainer.json overrides it, but fix the source:"
+    warn "     \"dev.containers.gitCredentialHelperConfigLocation\": \"none\"."
+  fi
+
+  # The forwarded SSH agent. Clearing SSH_AUTH_SOCK (devcontainer.json's
+  # remoteEnv) is only half the job: the editor also creates a real socket in
+  # /tmp, and any process can find it by globbing whether or not the variable is
+  # set. Delete it. It comes back on the next attach, which is why the only
+  # durable fix is to stop the agent on the host — there is no VS Code setting
+  # for this, only `forwardWSLServices`, which does not cover the Windows agent.
+  local sock socks
+  socks="$(ls -1 "${TMPDIR:-/tmp}"/vscode-ssh-auth-*.sock 2>/dev/null || true)"
+  if [ -n "$socks" ]; then
+    leaks=1
+    warn ""
+    warn "  !! agentbox: your host's SSH agent is forwarded into this container."
+    warn "     An agent socket is a key to every host you can ssh to, usable by"
+    warn "     anything running in here."
+    for sock in $socks; do
+      if rm -f "$sock" 2>/dev/null && [ ! -e "$sock" ]; then
+        warn "     Removed $sock (it returns on the next attach)."
+      else
+        unfixed=1
+        warn "     COULD NOT REMOVE $sock"
+      fi
+    done
+    warn "     Fix it at the source: stop the agent on the host"
+    warn "     (Windows: Stop-Service ssh-agent; Set-Service ssh-agent -StartupType Disabled)"
+    warn "     or drive the container with the devcontainer CLI, which forwards nothing."
+  elif [ -n "${SSH_AUTH_SOCK:-}" ]; then
+    leaks=1
+    warn ""
+    warn "  !! agentbox: SSH_AUTH_SOCK is set ($SSH_AUTH_SOCK) but no forwarded"
+    warn "     socket was found. Check what set it."
+  fi
+
+  [ "$leaks" = 1 ] && warn ""
+  return "$unfixed"
+}
+
+# The guards must be present, root-owned in the image, and actually reachable.
+check_guards() {
+  if [ ! -x /usr/local/share/agentbox/bin/gh ] \
+     || [ ! -x /usr/local/share/agentbox/hooks/pre-push ]; then
+    die "the guards are missing from the image. Rebuild the container."
+  fi
+
+  local hooks
+  if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    hooks="$(git rev-parse --git-path hooks 2>/dev/null || true)"
+  else
+    # Not a git repo (yet) — nothing to guard, and no reason to alarm anyone.
+    hooks=/usr/local/share/agentbox/hooks
+  fi
+  case "$hooks" in
+    /usr/local/share/agentbox/hooks*) : ;;
+    *)
+      warn ""
+      warn "  !! agentbox: the pre-push guard is NOT active for this repo."
+      warn "     git resolves hooks to: ${hooks:-<unknown>}"
+      warn "     Something (usually a repo-local core.hooksPath, e.g. husky) is"
+      warn "     overriding it. Pushes to main are unguarded until that is fixed."
+      warn ""
+      ;;
+  esac
+
+  # The `gh` on PATH must be the shim, not the real thing.
+  case "$(command -v gh 2>/dev/null || true)" in
+    /usr/local/share/agentbox/bin/gh) : ;;
+    *)
+      warn ""
+      warn "  !! agentbox: 'gh' resolves to $(command -v gh 2>/dev/null || echo '<nothing>'),"
+      warn "     not the merge guard at /usr/local/share/agentbox/bin/gh."
+      warn "     PR merges are unguarded in this shell."
+      warn ""
+      ;;
+  esac
+}
+
+# --audit runs at attach time, which is the only moment the editor's SSH agent
+# proxy actually exists — postCreate and postStart both run before it.
+if [ "$MODE" = audit ]; then
+  check_host_bleed || die "a forwarded SSH agent is still reachable in this container."
+  check_guards
+  exit 0
+fi
 
 # ---------------------------------------------------------------------------
 # 1. Git, in the container's own global config.
@@ -51,68 +197,21 @@ must git config --global --add url."https://github.com/".insteadOf "ssh://git@gi
 
 # ---------------------------------------------------------------------------
 # 2. Keep the host out.
-#
-#    With its DEFAULT settings the VS Code Dev Containers extension copies your
-#    host ~/.gitconfig in, installs a credential helper that bridges to your
-#    host's credential store, copies your Docker registry credentials, and
-#    forwards your SSH agent when one is running. Every one of those hands the
-#    agent reach far beyond this repo.
-#
-#    devcontainer.json neutralises the credential bridge declaratively (the
-#    GIT_CONFIG_* block) and empties SSH_AUTH_SOCK. The real fix is host-side —
-#    README, "Host settings you must set". This section removes what it can and
-#    is loud about the rest, because a silent leak is the whole problem.
 # ---------------------------------------------------------------------------
-LEAKS=0
-
-# Nothing in this container uses Docker, so copied registry credentials are pure
-# risk. This file is in the container's own filesystem; deleting it touches
-# nothing on your host.
-if [ -s "$HOME/.docker/config.json" ] \
-   && grep -q '"auths"' "$HOME/.docker/config.json" 2>/dev/null; then
-  rm -f "$HOME/.docker/config.json"
-  LEAKS=1
-  warn ""
-  warn "  !! agentbox: deleted host Docker registry credentials that the editor"
-  warn "     copied in. Set \"dev.containers.dockerCredentialHelper\": false."
-fi
-
-# Any credential helper that is not ours points somewhere we do not control.
-# (The second grep drops entries with an EMPTY value — those are chain resets,
-# which is exactly what we want to see. Note git prints an empty value as the
-# key followed by a trailing space, hence [[:space:]]*$ rather than $.)
-foreign_helpers="$(git config --show-origin --get-regexp '^credential\..*helper$' 2>/dev/null \
-                   | grep -v 'gh auth git-credential' \
-                   | grep -vE 'credential\.[^[:space:]]*helper[[:space:]]*$' \
-                   || true)"
-if [ -n "$foreign_helpers" ]; then
-  LEAKS=1
-  warn ""
-  warn "  !! agentbox: a git credential helper other than gh's is configured:"
-  printf '%s\n' "$foreign_helpers" | sed 's/^/       /' >&2
-  warn "     That is usually the editor's bridge to your HOST credential store,"
-  warn "     which reaches every repo you have ever pushed to. The GIT_CONFIG_*"
-  warn "     block in devcontainer.json overrides it, but fix the source:"
-  warn "     \"dev.containers.gitCredentialHelperConfigLocation\": \"none\"."
-fi
-
-# An agent socket is a key to every host you can ssh to.
-if [ -n "${SSH_AUTH_SOCK:-}" ]; then
-  LEAKS=1
-  warn ""
-  warn "  !! agentbox: SSH_AUTH_SOCK is set ($SSH_AUTH_SOCK) — your host's SSH"
-  warn "     agent has been forwarded in. Nothing in here needs it; new shells"
-  warn "     unset it, but processes the editor starts may still see it."
-fi
-
-[ "$LEAKS" = 1 ] && warn ""
+check_host_bleed || true   # at create/start time the proxy socket does not
+                           # exist yet; --audit is what catches it
 
 # ---------------------------------------------------------------------------
 # 3. GitHub: identity and credentials, from the token in `gh`.
+#
+#    The token's scope is the boundary this whole container rests on, so a token
+#    that reaches more than this repo is treated as a failure, not a warning.
 # ---------------------------------------------------------------------------
 GH_READY=0
-TOKEN_KIND="unknown"
+TOKEN_KIND="none"
 TOKEN_REPOS=""
+TOKEN_BROAD=0
+BROAD_REASON=""
 if gh auth status >/dev/null 2>&1; then
   GH_READY=1
 
@@ -139,39 +238,51 @@ if gh auth status >/dev/null 2>&1; then
 
   # A fine-grained token (github_pat_...) is the mechanism that CAN limit this
   # container to selected repositories. It does not by itself prove the token
-  # was limited to one — see the reach check below.
+  # was limited to one — hence the reach check below.
   case "$(gh auth token 2>/dev/null || true)" in
     github_pat_*) TOKEN_KIND="fine-grained" ;;
     "")           TOKEN_KIND="unknown" ;;
     gho_*)        TOKEN_KIND="oauth"
-                  warn ""
-                  warn "  !! agentbox: gh holds an OAuth token from a browser login, not a"
-                  warn "     fine-grained token. It carries your whole account's access."
-                  warn "     See README, 'The GitHub token'."
-                  warn "" ;;
+                  TOKEN_BROAD=1
+                  BROAD_REASON="it is an OAuth token from a browser login, which carries your whole account's access" ;;
     *)            TOKEN_KIND="classic"
-                  warn ""
-                  warn "  !! agentbox: the token in gh is NOT fine-grained (github_pat_...)."
-                  warn "     A classic token reaches every repo on your account, so this"
-                  warn "     container is not limited to this repo at all."
-                  warn "     See README, 'The GitHub token'."
-                  warn "" ;;
+                  TOKEN_BROAD=1
+                  BROAD_REASON="it is a classic token, which reaches every repo on your account" ;;
   esac
 
-  # How many repositories the token can actually reach. Advisory, and only on a
-  # full run: being fine-grained says nothing about how many repos you selected
-  # when you created it, and a token granted three looks exactly like a token
-  # granted one.
-  if [ "$QUIET" = 0 ] && [ "$GH_READY" = 1 ]; then
-    TOKEN_REPOS="$(gh api 'user/repos?per_page=100' -q '.[].full_name' 2>/dev/null | wc -l | tr -d ' ')"
-    [ "$TOKEN_REPOS" = 0 ] && TOKEN_REPOS=""
-    if [ -n "$TOKEN_REPOS" ] && [ "$TOKEN_REPOS" -gt 1 ] 2>/dev/null; then
+  # How many repositories the token can actually reach. If the call fails (no
+  # network, endpoint refused) this stays empty and is not held against you —
+  # the check only ever fires on a positive answer.
+  TOKEN_REPOS="$(gh api 'user/repos?per_page=100' -q '.[].full_name' 2>/dev/null | wc -l | tr -d ' ')"
+  [ "$TOKEN_REPOS" = 0 ] && TOKEN_REPOS=""
+  if [ -n "$TOKEN_REPOS" ] && [ "$TOKEN_REPOS" -gt 1 ] 2>/dev/null; then
+    TOKEN_BROAD=1
+    BROAD_REASON="${BROAD_REASON:-it reaches $TOKEN_REPOS repositories, not just this one}"
+  fi
+
+  if [ "$TOKEN_BROAD" = 1 ]; then
+    if [ "${AGENTBOX_ALLOW_BROAD_TOKEN:-0}" = "1" ]; then
       warn ""
-      warn "  !! agentbox: this token reaches $TOKEN_REPOS repositories, not just this one."
-      warn "     Fine-grained tokens can select several repos. If that was not"
-      warn "     deliberate, re-issue it with 'Only select repositories' set to"
-      warn "     this repo alone."
+      warn "  !! agentbox: continuing with a broad token because"
+      warn "     AGENTBOX_ALLOW_BROAD_TOKEN=1 ($TOKEN_KIND, reaches ${TOKEN_REPOS:-?} repos)."
+      warn "     This container is NOT limited to this repository."
       warn ""
+    else
+      warn ""
+      warn "  !! agentbox: the GitHub token in this container is too broad —"
+      warn "     $BROAD_REASON."
+      warn ""
+      warn "     Repository scope is the boundary everything else here rests on,"
+      warn "     so this is a hard stop rather than a warning. Replace it with a"
+      warn "     fine-grained token limited to this repo alone:"
+      warn "       https://github.com/settings/personal-access-tokens/new"
+      warn "       Repository access: Only select repositories -> this repo"
+      warn "       Permissions: Contents RW, Pull requests RW, Metadata RO"
+      warn "     then:  gh auth login --hostname github.com --git-protocol https"
+      warn ""
+      warn "     Deliberate? Set \"AGENTBOX_ALLOW_BROAD_TOKEN\": \"1\" in"
+      warn "     devcontainer.json's containerEnv."
+      die "refusing to run an agent in bypass mode against a token this wide."
     fi
   fi
 fi
@@ -268,6 +379,13 @@ sync_python() {
     if [ -f "$WORKSPACE/requirements-dev.txt" ]; then
       uv pip install --python "$VENV/bin/python" -r "$WORKSPACE/requirements-dev.txt" || return 1
     fi
+  elif [ -f "$DEPS_STAMP" ]; then
+    # There WERE manifests (we have a stamp from a previous sync) and now there
+    # are none — they were deleted. Keeping the old packages would leave a venv
+    # matching a file that no longer exists, which is the same drift as above.
+    say "[agentbox] No dependency manifest any more — resetting the venv..."
+    rm -rf "$VENV"
+    uv venv "$VENV" >/dev/null || return 1
   else
     # No dependency file yet: still give the box a working interpreter, so
     # `python` in a terminal is the managed one rather than Debian's.
@@ -318,40 +436,7 @@ fi
 # ---------------------------------------------------------------------------
 # 6. Guardrail health check.
 # ---------------------------------------------------------------------------
-if [ ! -x /usr/local/share/agentbox/bin/gh ] \
-   || [ ! -x /usr/local/share/agentbox/hooks/pre-push ]; then
-  die "the guards are missing from the image. Rebuild the container."
-fi
-
-if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-  HOOKS_DIR="$(git rev-parse --git-path hooks 2>/dev/null || true)"
-else
-  # Not a git repo (yet) — nothing to guard, and no reason to alarm anyone.
-  HOOKS_DIR=/usr/local/share/agentbox/hooks
-fi
-case "$HOOKS_DIR" in
-  /usr/local/share/agentbox/hooks*) : ;;
-  *)
-    warn ""
-    warn "  !! agentbox: the pre-push guard is NOT active for this repo."
-    warn "     git resolves hooks to: ${HOOKS_DIR:-<unknown>}"
-    warn "     Something (usually a repo-local core.hooksPath, e.g. husky) is"
-    warn "     overriding it. Pushes to main are unguarded until that is fixed."
-    warn ""
-    ;;
-esac
-
-# The `gh` on PATH must be the shim, not the real thing.
-case "$(command -v gh 2>/dev/null || true)" in
-  /usr/local/share/agentbox/bin/gh) : ;;
-  *)
-    warn ""
-    warn "  !! agentbox: 'gh' resolves to $(command -v gh 2>/dev/null || echo '<nothing>'),"
-    warn "     not the merge guard at /usr/local/share/agentbox/bin/gh."
-    warn "     PR merges are unguarded in this shell."
-    warn ""
-    ;;
-esac
+check_guards
 
 # ---------------------------------------------------------------------------
 # 7. Summary.
@@ -371,6 +456,8 @@ if [ "$GH_READY" = 0 ]; then
         -> choose "Paste an authentication token"
 
       bash .devcontainer/setup.sh      # picks up your commit identity
+
+  A token that reaches more than this repo is refused; see the README.
 
   Then log the agents in (once each; both persist across rebuilds):
 
