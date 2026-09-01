@@ -32,7 +32,7 @@ this repo                      any repo of yours
 
 | Branch   | What you get |
 |----------|--------------|
-| `main`   | Claude Code, Codex, git, `gh`, and the guardrails. Node 24 base (Codex ships as an npm package). |
+| `main`   | Claude Code, Codex, git, `gh`, and the guardrails. Debian slim base, no language runtime at all. |
 | `python` | The same, plus [uv](https://docs.astral.sh/uv/) and a uv-managed **Python 3.13**, auto-synced venv, Python VS Code extensions. |
 
 Check out the branch you want, then apply it — see
@@ -99,31 +99,32 @@ only stopping the agent (or using the CLI) actually ends it.
 ### Not covered — read this bit
 
 - **The container is not secret-free.** It holds its own Claude, Codex and
-  GitHub credentials. Anything running as `node`, including code an agent
+  GitHub credentials. Anything running as `agent`, including code an agent
   executes, can read them.
 - **Your working tree is mounted read-write, including untracked and gitignored
   files.** If this repo keeps a `.env`, a `*.pem` or a local database, the agent
   can read and wreck it. Committed work is recoverable; uncommitted work in this
   repo is not.
-- **Egress is unrestricted.** Claude and Codex need their APIs, npm needs the
-  registry. That means source can leave, and under Docker Desktop the container
-  can reach `host.docker.internal` — including a stack running on your host.
-  Real network control needs an egress proxy or a VM, not a flag in a JSON file.
+- **Egress is unrestricted.** Claude and Codex need their APIs, and the package
+  index needs reaching. That means source can leave, and under Docker Desktop
+  the container can reach `host.docker.internal` — including a stack running on
+  your host. Real network control needs an egress proxy or a VM, not a flag in a
+  JSON file.
   It also means the token's scope only limits **authenticated** access: any
   *public* repo on GitHub stays clonable, as it is from any machine on the
   internet. That is a deliberate, accepted position here — the boundary this box
   defends is your private code and your credentials, not the public internet.
-- **Supply chain, and the agents are rolling-latest.** `npm install`, and on the
-  `python` branch `uv sync`, run package-controlled code with network access.
-  The base image is tag-pinned and the `github-cli` feature is digest-pinned in
-  `devcontainer-lock.json`, but the agents are not: the build runs the current
-  Claude installer and installs `@openai/codex@latest`, so a rebuild in three
-  months installs whatever is current then, not what you have today. Pin both
-  with the `CLAUDE_VERSION` / `CODEX_VERSION` build args in `devcontainer.json`
-  for a reproducible rebuild. (The Claude installer does check the binary it
-  downloads against a published sha256.) A rolling default is the right trade
-  for a box whose whole job is running the newest agents — but it is a reason
-  the box is disposable, not a reason to trust it.
+- **Supply chain, and the agents are rolling-latest.** `uv sync` runs
+  package-controlled build code with network access. The base image is
+  tag-pinned and the `github-cli` feature is digest-pinned in
+  `devcontainer-lock.json`, but the agents are not: the build runs whatever
+  Claude and Codex ship that day, so a rebuild in three months installs what is
+  current then, not what you have today. Pin both with the `CLAUDE_VERSION` /
+  `CODEX_VERSION` build args in `devcontainer.json` for a reproducible rebuild.
+  (Both vendor installers do verify their download against a published sha256.)
+  A rolling default is the right trade for a box whose whole job is running the
+  newest agents — but it is a reason the box is disposable, not a reason to
+  trust it.
 
 The design goal is **disposability**: everything an agent can damage from in
 here is either recoverable through git or belongs to this one repo.
@@ -452,7 +453,7 @@ Other knobs:
 ```
 .devcontainer/
 ├── devcontainer.json   mounts, volumes, hardening, env, lifecycle
-├── Dockerfile          Node 24 + gh + Claude Code + Codex + uv, all user-owned
+├── Dockerfile          debian-slim + gh + Claude Code + Codex + uv, all user-owned
 ├── setup.sh            git config, gh identity, venv sync, host-bleed audit
 ├── guards/
 │   ├── bin/gh          shim that blocks PR merges
@@ -461,18 +462,25 @@ Other knobs:
 └── .gitattributes      forces LF so a Windows checkout can't break the scripts
 ```
 
-Both agents are installed **into the user's home** (`~/.local/bin` for Claude,
-`~/.npm-global` for Codex) rather than root-owned `/usr/local`, so they can
-update themselves in a container with no sudo:
+Both agents come from **their vendor's own installer** — `claude.ai/install.sh`
+and `chatgpt.com/codex/install.sh`, each verifying its download against a
+published sha256 — and both land in `~/.local/bin` rather than root-owned
+`/usr/local`, so they can update themselves in a container with no sudo:
 
 ```bash
 claude update
-npm install -g @openai/codex@latest
+curl -fsSL https://chatgpt.com/codex/install.sh | sh
 uv self update
 ```
 
+That is also why the only language runtime in this image is the Python you
+asked for. Codex is a static Rust binary; installing it from npm instead would
+mean carrying a ~1.5 GB Node image whose only job is to launch it through a
+shim. If you want Node in the box, add it as a devcontainer feature — don't
+take it as a side effect of an install method.
+
 The guards live outside the workspace and are root-owned on purpose: an agent
-running as `node` cannot edit them, unlike anything inside the mounted repo.
+running as `agent` cannot edit them, unlike anything inside the mounted repo.
 
 Five named volumes per repo keep config, memory and history across rebuilds:
 `…-claude` (`~/.claude`), `…-codex` (`~/.codex`), `…-gh` (`~/.config/gh`),

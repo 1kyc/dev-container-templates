@@ -68,26 +68,26 @@
     //
     // (Want one login for every repo? Drop the ${devcontainerId} part — the
     // trade-off is that every box then shares one token and one history.)
-    "source=agentbox-${localWorkspaceFolderBasename}-${devcontainerId}-claude,target=/home/node/.claude,type=volume",
-    "source=agentbox-${localWorkspaceFolderBasename}-${devcontainerId}-codex,target=/home/node/.codex,type=volume",
-    "source=agentbox-${localWorkspaceFolderBasename}-${devcontainerId}-gh,target=/home/node/.config/gh,type=volume",
+    "source=agentbox-${localWorkspaceFolderBasename}-${devcontainerId}-claude,target=/home/agent/.claude,type=volume",
+    "source=agentbox-${localWorkspaceFolderBasename}-${devcontainerId}-codex,target=/home/agent/.codex,type=volume",
+    "source=agentbox-${localWorkspaceFolderBasename}-${devcontainerId}-gh,target=/home/agent/.config/gh,type=volume",
     "source=agentbox-${localWorkspaceFolderBasename}-${devcontainerId}-history,target=/commandhistory,type=volume",
     // uv's download cache, so a rebuild does not re-fetch every wheel.
-    "source=agentbox-${localWorkspaceFolderBasename}-${devcontainerId}-uvcache,target=/home/node/.cache/uv,type=volume"
+    "source=agentbox-${localWorkspaceFolderBasename}-${devcontainerId}-uvcache,target=/home/agent/.cache/uv,type=volume"
   ],
 
   "containerEnv": {
     // Keep every Claude Code file (config, login, projects, history) inside the
     // volume above; without this, ~/.claude.json lands outside it and is lost
     // on rebuild.
-    "CLAUDE_CONFIG_DIR": "/home/node/.claude",
-    "CODEX_HOME": "/home/node/.codex",
+    "CLAUDE_CONFIG_DIR": "/home/agent/.claude",
+    "CODEX_HOME": "/home/agent/.codex",
     "HISTFILE": "/commandhistory/.bash_history",
 
     // The project venv lives in the container's home, NOT in the workspace, so
     // it cannot collide with a .venv your host already built for this repo and
     // it never crosses the bind mount. uv, `uv run` and setup.sh all honour it.
-    "UV_PROJECT_ENVIRONMENT": "/home/node/.venv",
+    "UV_PROJECT_ENVIRONMENT": "/home/agent/.venv",
 
     // ---- guardrail configuration (see guards/) ----------------------------
     // Branches the pre-push hook refuses to push to. Space separated; set to ""
@@ -185,7 +185,7 @@
       ],
       "settings": {
         // Matches UV_PROJECT_ENVIRONMENT above.
-        "python.defaultInterpreterPath": "/home/node/.venv/bin/python",
+        "python.defaultInterpreterPath": "/home/agent/.venv/bin/python",
         // setup.sh already activates the venv in every interactive shell; let
         // the extension not do it a second time.
         "python.terminal.activateEnvInCurrentTerminal": false
@@ -193,5 +193,5 @@
     }
   },
 
-  "remoteUser": "node"
+  "remoteUser": "agent"
 }
