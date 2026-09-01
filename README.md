@@ -28,7 +28,7 @@ this repo                      any repo of yours
 
 | Branch   | What you get |
 |----------|--------------|
-| `main`   | Claude Code, Codex, git, `gh`, and the guardrails. Node 24 base (Codex ships as an npm package). |
+| `main`   | Claude Code, Codex, git, `gh`, and the guardrails. Debian slim base, no language runtime at all. |
 | `python` | The same, plus [uv](https://docs.astral.sh/uv/) and a uv-managed **Python 3.13**, auto-synced venv, Python VS Code extensions. |
 
 Check out the branch you want, then apply it — see
@@ -95,7 +95,7 @@ only stopping the agent (or using the CLI) actually ends it.
 ### Not covered — read this bit
 
 - **The container is not secret-free.** It holds its own Claude, Codex and
-  GitHub credentials. Anything running as `node`, including code an agent
+  GitHub credentials. Anything running as `agent`, including code an agent
   executes, can read them.
 - **Your working tree is mounted read-write, including untracked and gitignored
   files.** If this repo keeps a `.env`, a `*.pem` or a local database, the agent
@@ -399,7 +399,7 @@ Other knobs:
 ```
 .devcontainer/
 ├── devcontainer.json   mounts, volumes, hardening, env, lifecycle
-├── Dockerfile          Node 24 + gh + Claude Code + Codex, all user-owned
+├── Dockerfile          debian-slim + gh + Claude Code + Codex, all user-owned
 ├── setup.sh            git config, gh identity, agent defaults, host-bleed audit
 ├── guards/
 │   ├── bin/gh          shim that blocks PR merges
@@ -408,17 +408,24 @@ Other knobs:
 └── .gitattributes      forces LF so a Windows checkout can't break the scripts
 ```
 
-Both agents are installed **into the user's home** (`~/.local/bin` for Claude,
-`~/.npm-global` for Codex) rather than root-owned `/usr/local`, so they can
-update themselves in a container with no sudo:
+Both agents come from **their vendor's own installer** — `claude.ai/install.sh`
+and `chatgpt.com/codex/install.sh`, each verifying its download against a
+published sha256 — and both land in `~/.local/bin` rather than root-owned
+`/usr/local`, so they can update themselves in a container with no sudo:
 
 ```bash
 claude update
-npm install -g @openai/codex@latest
+curl -fsSL https://chatgpt.com/codex/install.sh | sh
 ```
 
+That is also why there is no language runtime in the image. Codex is a static
+Rust binary; installing it from npm instead would mean carrying a ~1.5 GB Node
+image whose only job is to launch it through a shim. If you want Node in the
+box, add it as a devcontainer feature or branch off `main` — don't take it as a
+side effect of an install method.
+
 The guards live outside the workspace and are root-owned on purpose: an agent
-running as `node` cannot edit them, unlike anything inside the mounted repo.
+running as `agent` cannot edit them, unlike anything inside the mounted repo.
 
 Four named volumes per repo keep config, memory and history across rebuilds:
 `…-claude` (`~/.claude`), `…-codex` (`~/.codex`), `…-gh` (`~/.config/gh`),
