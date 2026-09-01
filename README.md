@@ -101,25 +101,23 @@ only stopping the agent (or using the CLI) actually ends it.
   files.** If this repo keeps a `.env`, a `*.pem` or a local database, the agent
   can read and wreck it. Committed work is recoverable; uncommitted work in this
   repo is not.
-- **Egress is unrestricted.** Claude and Codex need their APIs, npm needs the
-  registry. That means source can leave, and under Docker Desktop the container
-  can reach `host.docker.internal` — including a stack running on your host.
-  Real network control needs an egress proxy or a VM, not a flag in a JSON file.
-  It also means the token's scope only limits **authenticated** access: any
-  *public* repo on GitHub stays clonable, as it is from any machine on the
+- **Egress is unrestricted.** Claude and Codex need their APIs, and the package
+  index needs reaching. That means source can leave, and under Docker Desktop
+  the container can reach `host.docker.internal` — including a stack running on
+  your host. Real network control needs an egress proxy or a VM, not a flag in a
+  JSON file. It also means the token's scope only limits **authenticated**
+  access: any *public* repo on GitHub stays clonable, as it is from any machine on the
   internet. That is a deliberate, accepted position here — the boundary this box
   defends is your private code and your credentials, not the public internet.
-- **Supply chain, and the agents are rolling-latest.** `npm install`, and on the
-  `python` branch `uv sync`, run package-controlled code with network access.
-  The base image is tag-pinned and the `github-cli` feature is digest-pinned in
-  `devcontainer-lock.json`, but the agents are not: the build runs the current
-  Claude installer and installs `@openai/codex@latest`, so a rebuild in three
-  months installs whatever is current then, not what you have today. Pin both
-  with the `CLAUDE_VERSION` / `CODEX_VERSION` build args in `devcontainer.json`
-  for a reproducible rebuild. (The Claude installer does check the binary it
-  downloads against a published sha256.) A rolling default is the right trade
-  for a box whose whole job is running the newest agents — but it is a reason
-  the box is disposable, not a reason to trust it.
+- **The agents are rolling-latest.** The base image is tag-pinned and the
+  `github-cli` feature is digest-pinned in `devcontainer-lock.json`, but the
+  agents are not: the build runs whatever Claude and Codex ship that day, so a
+  rebuild in three months installs what is current then, not what you have
+  today. Pin both with the `CLAUDE_VERSION` / `CODEX_VERSION` build args in
+  `devcontainer.json` for a reproducible rebuild. (Both vendor installers do
+  verify their download against a published sha256.) A rolling default is the
+  right trade for a box whose whole job is running the newest agents — but it is
+  a reason the box is disposable, not a reason to trust it.
 
 The design goal is **disposability**: everything an agent can damage from in
 here is either recoverable through git or belongs to this one repo.
