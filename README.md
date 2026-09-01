@@ -10,10 +10,11 @@ else, and its GitHub token is one you scope to that repo alone. Inside it the
 agents can commit, pull, push a branch and open a PR. They cannot reach your
 other repos, and they will not push to `main` or merge a PR.
 
-Two things carry that weight and neither is in this repo: the **scope you give
-the token**, and **six VS Code settings on your host** that stop your editor
-handing the container your own credentials. Both are one-time, and both are
-below.
+Two things carry that weight and neither of them lives in this repo: the **scope
+you give the token**, and a **one-time host setup** — six VS Code settings plus
+a stopped SSH agent — that keeps your editor from handing the container your own
+credentials. Both are below, and the container refuses to report itself ready
+when it can tell that either is wrong.
 
 ```
 this repo                      any repo of yours
@@ -43,7 +44,7 @@ The guarantees come in two tiers, and only the first tier is enforcement.
 | Guarantee | How |
 |---|---|
 | No access to your other repos *on disk* | Only the repo folder you opened is mounted. No host home, no `~/.ssh`, no other checkout, no Docker socket. Mounts only, though — your editor is a separate channel, see [below](#the-editor-is-a-hole-in-all-of-this). |
-| No access to your other repos *on GitHub* | The container's only credential is a **fine-grained token, scoped when you create it**. GitHub enforces whatever scope you granted; grant one repo and the token is useless against anything else. `setup.sh` reports how many repos it can actually reach. |
+| No *authenticated* access to your other repos on GitHub | The container's only credential is a **fine-grained token, scoped when you create it**. GitHub enforces whatever scope you granted. `setup.sh` checks what the token actually reaches and **refuses to finish** if it reaches more than this repo. Egress is open, so *public* repos stay readable — see [Not covered](#not-covered--read-this-bit). |
 | Per-repo isolation between agentboxes | Volume names include `${devcontainerId}`, which is unique per repo *path*. Two different repos that happen to share a folder name do not share a token or a history. |
 | No root, no host escape surface | `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--pids-limit`, default seccomp, no privileged Docker. Also means **no sudo** — packages go in the `Dockerfile`. |
 | Your uncommitted host work elsewhere | Untouchable; it isn't mounted. |
@@ -75,14 +76,21 @@ setting. Verified against extension 0.466.0:
 | `dev.containers.forwardWSLServices` | `true` | |
 | `dev.containers.mountWaylandSocket` | `true` | (Linux hosts) |
 
-It also forwards your **SSH agent** whenever one is running on the host — an
-agent socket is a key to every host you can `ssh` to.
+It also forwards your **SSH agent** whenever one is running on the host, and
+that one has **no setting at all** — `forwardWSLServices` covers WSL services,
+not the Windows agent. The extension creates a real socket in the container
+(`/tmp/vscode-ssh-auth-*.sock`, straight from its own source), so emptying
+`SSH_AUTH_SOCK` does not help on its own: anything in the container can find the
+socket by globbing `/tmp` and use it. An agent socket is a key to every host you
+can `ssh` to.
 
 So [Host settings you must set](#host-settings-you-must-set) is a required step,
 not a tip. The container does what it can on its own — it resets git's credential
-helper chain so the bridge is ignored, empties `SSH_AUTH_SOCK`, deletes copied
-Docker credentials, and `setup.sh` warns loudly about anything it finds — but
-those are backstops for a host you configured correctly, not a substitute.
+helper chain so the bridge is ignored, empties `SSH_AUTH_SOCK`, **deletes the
+forwarded agent socket at attach time and fails loudly if it cannot**, and
+deletes copied Docker credentials — but those are backstops for a host you
+configured correctly, not a substitute. The socket comes back on every attach;
+only stopping the agent (or using the CLI) actually ends it.
 
 ### Not covered — read this bit
 
@@ -97,15 +105,21 @@ those are backstops for a host you configured correctly, not a substitute.
   registry. That means source can leave, and under Docker Desktop the container
   can reach `host.docker.internal` — including a stack running on your host.
   Real network control needs an egress proxy or a VM, not a flag in a JSON file.
-- **Supply chain, and the image is rolling-latest.** `npm install`, and on the
+  It also means the token's scope only limits **authenticated** access: any
+  *public* repo on GitHub stays clonable, as it is from any machine on the
+  internet. That is a deliberate, accepted position here — the boundary this box
+  defends is your private code and your credentials, not the public internet.
+- **Supply chain, and the agents are rolling-latest.** `npm install`, and on the
   `python` branch `uv sync`, run package-controlled code with network access.
-  The base image is tag-pinned, but the agents are not: the build runs the
-  current Claude installer and installs `@openai/codex@latest`, so a rebuild in
-  three months installs whatever is current then, not what you have today. Pin
-  both with the `CLAUDE_VERSION` / `CODEX_VERSION` build args in
-  `devcontainer.json` if you need a reproducible rebuild. (The Claude installer
-  does check the binary it downloads against a published sha256.) This is a
-  reason the box is disposable, not a reason to trust it.
+  The base image is tag-pinned and the `github-cli` feature is digest-pinned in
+  `devcontainer-lock.json`, but the agents are not: the build runs the current
+  Claude installer and installs `@openai/codex@latest`, so a rebuild in three
+  months installs whatever is current then, not what you have today. Pin both
+  with the `CLAUDE_VERSION` / `CODEX_VERSION` build args in `devcontainer.json`
+  for a reproducible rebuild. (The Claude installer does check the binary it
+  downloads against a published sha256.) A rolling default is the right trade
+  for a box whose whole job is running the newest agents — but it is a reason
+  the box is disposable, not a reason to trust it.
 
 The design goal is **disposability**: everything an agent can damage from in
 here is either recoverable through git or belongs to this one repo.
@@ -149,6 +163,21 @@ The last one is already the default; it is here so the whole set can be pasted
 and audited as one block. If you use dev containers for other work where the
 credential bridge is convenient, set these in the **workspace** settings of the
 repos you run agents in instead of user-wide.
+
+**And stop your SSH agent.** There is no setting for agent forwarding — if an
+agent is running when you attach, the extension forwards it, full stop. On
+Windows:
+
+```powershell
+Get-Service ssh-agent          # Stopped + Disabled is what you want
+Stop-Service ssh-agent
+Set-Service ssh-agent -StartupType Disabled
+```
+
+On macOS/Linux, `ssh-agent` is usually running as part of your session; either
+accept the risk or drive the container from the terminal instead. The container
+deletes the forwarded socket at attach time and refuses quietly-carrying-on if
+it cannot, but it can only do that *after* the socket exists.
 
 They cost you nothing here: this container has its own GitHub token, and
 `setup.sh` sets your commit identity from it.
@@ -218,6 +247,17 @@ Create it at
 
 Then paste it into `gh` inside the container (step 5 above). `setup.sh` runs
 `gh auth setup-git`, so plain `git push` uses the same token.
+
+**A token wider than this repo is a hard stop.** `setup.sh` checks the token's
+kind and asks GitHub how many repositories it can actually reach; a classic
+token, an OAuth token from `gh auth login --web`, or a fine-grained token with
+several repos selected makes the run exit non-zero, which fails the container's
+lifecycle command. That is deliberate: this scope is the boundary the whole box
+rests on, and a warning scrolled past in a terminal is not a boundary. If a
+wider token is genuinely what you want, set
+`"AGENTBOX_ALLOW_BROAD_TOKEN": "1"` in `containerEnv` and it downgrades to a
+warning. (If the reach check cannot reach GitHub, it says nothing rather than
+guessing.)
 
 Note that "Pull requests: write" is also what lets a token merge, and "Contents:
 write" is what lets it push — GitHub has no permission that separates *push a
@@ -339,6 +379,7 @@ All of it is `containerEnv` in `.devcontainer/devcontainer.json`:
 |---|---|---|
 | `AGENTBOX_PROTECTED_BRANCHES` | `main master` | Branches `pre-push` refuses. Space separated; `""` disables the hook. |
 | `AGENTBOX_ALLOW_MERGE` | `0` | `1` lets `gh pr merge` through. Also works per-command: `AGENTBOX_ALLOW_MERGE=1 gh pr merge 12`. |
+| `AGENTBOX_ALLOW_BROAD_TOKEN` | unset (`0`) | `1` downgrades the broad-token hard stop to a warning. Without it, a classic/OAuth token, or a fine-grained one reaching several repos, fails the lifecycle command. |
 | `AGENTBOX_GIT_NAME` / `AGENTBOX_GIT_EMAIL` | unset | Pin the commit identity instead of deriving it from the token's account. |
 | `GIT_CONFIG_COUNT` / `KEY_n` / `VALUE_n` | `core.hooksPath` + a credential-helper reset | Git reads these *after* every config file, so they beat the system config, a host `~/.gitconfig` your editor copied in, and the repo's own `.git/config`. Index 0 is the push guard; 1 and 2 reset the credential chain and leave only gh's repo-scoped token. **Do not delete the block** — if the repo uses **husky**, point `VALUE_0` at its hooks dir instead (you lose the push guard; `setup.sh` warns when it is not active). |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | volume paths | Keep every agent file inside the persistent volumes. Don't change without changing the mounts. |
@@ -359,10 +400,11 @@ Other knobs:
 .devcontainer/
 ├── devcontainer.json   mounts, volumes, hardening, env, lifecycle
 ├── Dockerfile          Node 24 + gh + Claude Code + Codex, all user-owned
-├── setup.sh            git config, gh identity, agent defaults, health checks
+├── setup.sh            git config, gh identity, agent defaults, host-bleed audit
 ├── guards/
 │   ├── bin/gh          shim that blocks PR merges
 │   └── hooks/pre-push  hook that blocks pushes to protected branches
+├── devcontainer-lock.json  digest-pins the github-cli feature
 └── .gitattributes      forces LF so a Windows checkout can't break the scripts
 ```
 
