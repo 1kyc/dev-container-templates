@@ -259,7 +259,10 @@ TOKEN_KIND="none"
 TOKEN_REPOS=""
 TOKEN_SCOPE=""
 ORIGIN_REPO=""
+ORIGIN_PUSH=""
+EXTRA_REPOS=0
 TOKEN_BROAD=0
+TOKEN_NOPUSH=0
 BROAD_REASON=""
 if gh auth status >/dev/null 2>&1; then
   GH_READY=1
@@ -316,32 +319,46 @@ if gh auth status >/dev/null 2>&1; then
   # leaves GH_READY=0 and the box comes up unauthenticated, which is safe. It
   # means a working token whose scope is unknown, and unknown scope is not
   # something to point an unattended agent at.
-  if repos_json="$(gh api 'user/repos?per_page=100' 2>/dev/null)"; then
-    TOKEN_SCOPE="$(printf '%s' "$repos_json" \
-      | jq -r '.[] | select(.private == true or .permissions.push == true) | .full_name' 2>/dev/null \
-      | sort -u)"
-    TOKEN_REPOS="$(printf '%s\n' "$TOKEN_SCOPE" | grep -c . || true)"
+  # --paginate because the cap is 100 per page: without it, a broad token whose
+  # extra repositories happen to sort onto page two would sail through.
+  if repos_json="$(gh api --paginate 'user/repos?per_page=100' 2>/dev/null)"; then
+    # A jq failure here means the answer is unparseable, not that the token is
+    # narrow — pipefail makes the assignment fail so it lands in the same
+    # "unverifiable" branch rather than looking like an empty result.
+    if TOKEN_SCOPE="$(printf '%s' "$repos_json" \
+        | jq -r '.[] | select(.private == true or .permissions.push == true) | .full_name' \
+        | sort -u)"; then
+      TOKEN_REPOS="$(printf '%s\n' "$TOKEN_SCOPE" | grep -c . || true)"
 
-    # Anything in that set other than the repo we are actually working on.
-    origin_url="$(git -C "$WORKSPACE" remote get-url origin 2>/dev/null || true)"
-    ORIGIN_REPO="$(printf '%s' "$origin_url" \
-      | sed -E 's#^(https?://[^/]+/|git@[^:]+:|ssh://[^/]+/)##; s#\.git$##')"
-    if [ -n "$ORIGIN_REPO" ]; then
-      extra="$(printf '%s\n' "$TOKEN_SCOPE" | grep -vxF "$ORIGIN_REPO" | grep -c . || true)"
+      origin_url="$(git -C "$WORKSPACE" remote get-url origin 2>/dev/null || true)"
+      ORIGIN_REPO="$(printf '%s' "$origin_url" \
+        | sed -E 's#^(https?://[^/]+/|git@[^:]+:|ssh://[^/]+/)##; s#\.git$##')"
+
+      # (a) Isolation: nothing sensitive beyond the repo we are working on.
+      if [ -n "$ORIGIN_REPO" ]; then
+        EXTRA_REPOS="$(printf '%s\n' "$TOKEN_SCOPE" | grep -vxF "$ORIGIN_REPO" | grep -c . || true)"
+      else
+        # No GitHub origin to compare against; one sensitive repo is still fine.
+        EXTRA_REPOS="$(( TOKEN_REPOS > 1 ? TOKEN_REPOS - 1 : 0 ))"
+      fi
+      if [ "$EXTRA_REPOS" -gt 0 ] 2>/dev/null; then
+        TOKEN_BROAD=1
+        BROAD_REASON="${BROAD_REASON:-it can write to, or privately read, $TOKEN_REPOS repositories${ORIGIN_REPO:+ rather than just $ORIGIN_REPO}}"
+      fi
+
+      # (b) Capability: it must actually be able to PUSH here. Membership of the
+      #     set above does not imply that — a private repo lands in it on read
+      #     access alone, so a read-only token for a private target would
+      #     otherwise look perfect right up until the first push fails.
+      if [ -n "$ORIGIN_REPO" ]; then
+        ORIGIN_PUSH="$(printf '%s' "$repos_json" \
+          | jq -r --arg o "$ORIGIN_REPO" '.[] | select(.full_name == $o) | .permissions.push' \
+          | grep -m1 . || true)"
+        [ "$ORIGIN_PUSH" = "true" ] || TOKEN_NOPUSH=1
+      fi
     else
-      # No GitHub origin to compare against; one writable repo is still fine.
-      extra="$(( TOKEN_REPOS > 1 ? TOKEN_REPOS - 1 : 0 ))"
-    fi
-
-    if [ "$extra" -gt 0 ] 2>/dev/null; then
       TOKEN_BROAD=1
-      BROAD_REASON="${BROAD_REASON:-it can write to, or privately read, $TOKEN_REPOS repositories${ORIGIN_REPO:+ rather than just $ORIGIN_REPO}}"
-    elif [ "$TOKEN_REPOS" = 0 ]; then
-      warn ""
-      warn "  !! agentbox: this token cannot write to any repository, including this"
-      warn "     one. Pushing a branch and opening a PR will fail. Check that you"
-      warn "     granted Contents: Read and write, and Pull requests: Read and write."
-      warn ""
+      BROAD_REASON="${BROAD_REASON:-its scope could not be verified — the answer GitHub returned about which repositories it reaches could not be parsed}"
     fi
   else
     TOKEN_BROAD=1
@@ -371,6 +388,33 @@ if gh auth status >/dev/null 2>&1; then
       warn "     Deliberate? Set \"AGENTBOX_ALLOW_BROAD_TOKEN\": \"1\" in"
       warn "     devcontainer.json's containerEnv."
       die "refusing to run an agent in bypass mode against a token this wide."
+    fi
+  fi
+
+  # The other half of the same question: too WIDE is a security problem, too
+  # NARROW is a broken box. A token that cannot push to this repo lets the
+  # agent work for an hour and then fail at `git push`, so say it now.
+  if [ "$TOKEN_NOPUSH" = 1 ]; then
+    if [ "${AGENTBOX_ALLOW_NO_PUSH:-0}" = "1" ]; then
+      warn ""
+      warn "  !! agentbox: this token cannot push to $ORIGIN_REPO. Continuing"
+      warn "     because AGENTBOX_ALLOW_NO_PUSH=1 — pushing and opening PRs will"
+      warn "     not work."
+      warn ""
+    else
+      warn ""
+      warn "  !! agentbox: this token cannot push to $ORIGIN_REPO."
+      warn ""
+      warn "     It authenticates, and it is not too broad — it simply lacks write"
+      warn "     access to the one repo this box exists to work on, so committing"
+      warn "     would work and pushing a branch would not. Re-issue it with:"
+      warn "       Repository access: Only select repositories -> $ORIGIN_REPO"
+      warn "       Permissions: Contents: Read and write"
+      warn "                    Pull requests: Read and write"
+      warn ""
+      warn "     Read-only on purpose? Set \"AGENTBOX_ALLOW_NO_PUSH\": \"1\" in"
+      warn "     devcontainer.json's containerEnv."
+      die "the token cannot push to this repository."
     fi
   fi
 fi
@@ -507,7 +551,8 @@ if [ "$QUIET" = 0 ]; then
 
     repo        $WORKSPACE
     commits as  $(git config --global user.name) <$(git config --global user.email)>
-    github      $(gh api user -q .login 2>/dev/null || echo '?') - $TOKEN_KIND token, writes to ${TOKEN_REPOS:-?} repo(s)
+    github      $(gh api user -q .login 2>/dev/null || echo '?') - $TOKEN_KIND token
+    scope       push to ${ORIGIN_REPO:-<no origin>}: $([ "$ORIGIN_PUSH" = true ] && echo yes || echo NO); other repos it can write or privately read: $EXTRA_REPOS
     protected   ${AGENTBOX_PROTECTED_BRANCHES:-<none>}   (push blocked)
     merges      $merges
 

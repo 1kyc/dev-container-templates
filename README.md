@@ -257,6 +257,12 @@ wider token is genuinely what you want, set
 `"AGENTBOX_ALLOW_BROAD_TOKEN": "1"` in `containerEnv` and it downgrades to a
 warning.
 
+**Too NARROW is a stop too.** A token that authenticates but cannot push to
+this repo would let an agent work for an hour and fail at `git push`, so that
+fails the same way. Note that read access is not write access: a private repo
+you can only read still looks "in scope", which is why the push permission is
+checked separately. Read-only on purpose? `"AGENTBOX_ALLOW_NO_PUSH": "1"`.
+
 **Unverifiable scope is also a stop.** If the token authenticates but GitHub
 will not say which repositories it reaches, the run fails the same way. Being
 *offline* is a different case and is not punished: `gh auth status` fails first,
@@ -384,6 +390,7 @@ All of it is `containerEnv` in `.devcontainer/devcontainer.json`:
 |---|---|---|
 | `AGENTBOX_PROTECTED_BRANCHES` | `main master` | Branches `pre-push` refuses. Space separated; `""` disables the hook. |
 | `AGENTBOX_ALLOW_MERGE` | `0` | `1` lets `gh pr merge` through. Also works per-command: `AGENTBOX_ALLOW_MERGE=1 gh pr merge 12`. |
+| `AGENTBOX_ALLOW_NO_PUSH` | unset (`0`) | `1` allows a token that cannot push to this repo. Without it, a read-only token fails the lifecycle command rather than failing later at `git push`. |
 | `AGENTBOX_ALLOW_BROAD_TOKEN` | unset (`0`) | `1` downgrades the broad-token hard stop to a warning. Without it, a classic/OAuth token, a fine-grained one reaching several repos, or one whose scope GitHub will not confirm, fails the lifecycle command. |
 | `AGENTBOX_GIT_NAME` / `AGENTBOX_GIT_EMAIL` | unset | Pin the commit identity instead of deriving it from the token's account. |
 | `GIT_CONFIG_COUNT` / `KEY_n` / `VALUE_n` | `core.hooksPath` + a credential-helper reset | Git reads these *after* every config file, so they beat the system config, a host `~/.gitconfig` your editor copied in, and the repo's own `.git/config`. Index 0 is the push guard; 1 and 2 reset the credential chain and leave only gh's repo-scoped token. **Do not delete the block** — if the repo uses **husky**, point `VALUE_0` at its hooks dir instead (you lose the push guard; `setup.sh` warns when it is not active). |
