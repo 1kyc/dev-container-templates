@@ -140,8 +140,12 @@
   // Applied by the editor to the processes it starts in here, which is where an
   // agent actually runs. VS Code forwards your host SSH agent into the
   // container whenever one is running, and an agent socket is a key to every
-  // host you can ssh to. Emptying it breaks that link. setup.sh also unsets it
-  // in ~/.bashrc, and warns if it ever arrives set.
+  // host you can ssh to.
+  //
+  // Emptying the variable only hides the socket: the editor still creates a
+  // real one under /tmp that anything can find by globbing. Deleting THAT is
+  // setup.sh --audit's job at attach time; this just keeps the obvious path
+  // from working, and ~/.bashrc unsets it for new shells too.
   "remoteEnv": {
     "SSH_AUTH_SOCK": ""
   },

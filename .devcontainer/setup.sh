@@ -68,23 +68,51 @@ check_host_bleed() {
     warn "     copied in. Set \"dev.containers.dockerCredentialHelper\": false."
   fi
 
-  # Any credential helper that is not ours points somewhere we do not control.
+  # Any credential helper that is not ours points somewhere we do not control —
+  # in practice, at your host's credential store, which reaches every repo you
+  # have ever pushed to. devcontainer.json's GIT_CONFIG_* block out-ranks it, but
+  # that is a mask, not a removal: `env -u GIT_CONFIG_COUNT git …` walks around
+  # it, and an agent in bypass mode can do exactly that. So delete it.
+  #
   # (The second grep drops entries with an EMPTY value — those are chain resets,
   # which is exactly what we want to see. Note git prints an empty value as the
   # key followed by a trailing space, hence [[:space:]]*$ rather than $.)
   local foreign
-  foreign="$(git config --show-origin --get-regexp '^credential\..*helper$' 2>/dev/null \
-             | grep -v 'gh auth git-credential' \
-             | grep -vE 'credential\.[^[:space:]]*helper[[:space:]]*$' \
-             || true)"
+  foreign_helpers_now() {
+    git config --show-origin --get-regexp '^credential\..*helper$' 2>/dev/null \
+      | grep -v 'gh auth git-credential' \
+      | grep -vE 'credential\.[^[:space:]]*helper[[:space:]]*$' \
+      || true
+  }
+  foreign="$(foreign_helpers_now)"
   if [ -n "$foreign" ]; then
     leaks=1
     warn ""
-    warn "  !! agentbox: a git credential helper other than gh's is configured:"
+    warn "  !! agentbox: a git credential helper other than gh's was configured:"
     printf '%s\n' "$foreign" | sed 's/^/       /' >&2
-    warn "     That is usually the editor's bridge to your HOST credential store,"
-    warn "     which reaches every repo you have ever pushed to. The GIT_CONFIG_*"
-    warn "     block in devcontainer.json overrides it, but fix the source:"
+
+    # Everything the editor writes by default lands in the container's own
+    # ~/.gitconfig, which we own. Drop the generic helper list there; gh's is
+    # URL-scoped (credential.https://github.com.helper) and survives.
+    git config --global --unset-all credential.helper 2>/dev/null || true
+    local key
+    for key in $(git config --global --name-only --get-regexp '^credential\..*helper$' 2>/dev/null); do
+      case "$(git config --global --get "$key" 2>/dev/null)" in
+        *'gh auth git-credential'*|'') : ;;
+        *) git config --global --unset-all "$key" 2>/dev/null || true ;;
+      esac
+    done
+
+    foreign="$(foreign_helpers_now)"
+    if [ -n "$foreign" ]; then
+      unfixed=1
+      warn "     COULD NOT REMOVE these (they live outside the config we own):"
+      printf '%s\n' "$foreign" | sed 's/^/       /' >&2
+    else
+      warn "     Removed from this container's git config (it returns whenever the"
+      warn "     editor reattaches)."
+    fi
+    warn "     Fix it at the source, on the host:"
     warn "     \"dev.containers.gitCredentialHelperConfigLocation\": \"none\"."
   fi
 
@@ -250,12 +278,21 @@ if gh auth status >/dev/null 2>&1; then
                   BROAD_REASON="it is a classic token, which reaches every repo on your account" ;;
   esac
 
-  # How many repositories the token can actually reach. If the call fails (no
-  # network, endpoint refused) this stays empty and is not held against you —
-  # the check only ever fires on a positive answer.
+  # How many repositories the token can actually reach: being fine-grained says
+  # nothing about how many repos you selected when you created it, and a token
+  # granted three looks exactly like a token granted one.
+  #
+  # Failing to answer is ALSO a stop. `gh auth status` already reached GitHub a
+  # few lines up, so a failure here does not mean "you are offline" — being
+  # offline leaves GH_READY=0 and the box comes up unauthenticated, which is
+  # safe. It means a working token whose scope is unknown, and unknown scope is
+  # not something to point an unattended agent at.
   TOKEN_REPOS="$(gh api 'user/repos?per_page=100' -q '.[].full_name' 2>/dev/null | wc -l | tr -d ' ')"
   [ "$TOKEN_REPOS" = 0 ] && TOKEN_REPOS=""
-  if [ -n "$TOKEN_REPOS" ] && [ "$TOKEN_REPOS" -gt 1 ] 2>/dev/null; then
+  if [ -z "$TOKEN_REPOS" ]; then
+    TOKEN_BROAD=1
+    BROAD_REASON="${BROAD_REASON:-its scope could not be verified — asking GitHub which repositories it reaches failed, even though the token itself authenticated}"
+  elif [ "$TOKEN_REPOS" -gt 1 ] 2>/dev/null; then
     TOKEN_BROAD=1
     BROAD_REASON="${BROAD_REASON:-it reaches $TOKEN_REPOS repositories, not just this one}"
   fi
