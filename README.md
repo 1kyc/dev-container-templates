@@ -420,7 +420,11 @@ published sha256 — and both land in `~/.local/bin` rather than root-owned
 
 ```bash
 claude update
-curl -fsSL https://chatgpt.com/codex/install.sh | sh
+# Codex: CODEX_HOME must point at the image copy, NOT the ~/.codex volume —
+# the installer puts ~330 MB wherever CODEX_HOME says. The variable is already
+# set in the container.
+curl -fsSL https://chatgpt.com/codex/install.sh -o /tmp/i.sh
+CODEX_HOME="$CODEX_STANDALONE_HOME" sh /tmp/i.sh
 ```
 
 That is also why there is no language runtime in the image. Codex is a static
@@ -452,7 +456,8 @@ re-enables sudo.
 
 **Permission denied on `~/.claude` or `~/.codex`.** A stale root-owned volume
 from an earlier image. Remove it and rebuild:
-`docker volume rm agentbox-<repo>-claude`.
+`docker volume rm agentbox-<repo>-<devcontainerId>-claude` — find the real name with
+`docker volume ls | grep agentbox`.
 
 **`setup.sh` says the pre-push guard is not active.** Something set a
 repo-local `core.hooksPath` — usually husky. Point `GIT_CONFIG_VALUE_0` at that

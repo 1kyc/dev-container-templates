@@ -178,6 +178,25 @@ check_guards() {
       ;;
   esac
 
+  # Codex's program must stay on the image, not in its persistent volume. An
+  # update run without CODEX_HOME pointed at the image copy moves ~330 MB into
+  # the per-repo volume and repoints the binary there, which quietly undoes the
+  # install layout and makes CODEX_VERSION stop meaning anything.
+  local codex_link
+  codex_link="$(readlink "$HOME/.local/bin/codex" 2>/dev/null || true)"
+  case "$codex_link" in
+    "${CODEX_HOME:-$HOME/.codex}"/*)
+      warn ""
+      warn "  !! agentbox: codex now runs out of its persistent volume:"
+      warn "       $codex_link"
+      warn "     Something re-ran the installer without CODEX_HOME pointed at the"
+      warn "     image copy. Put it back with:"
+      warn "       curl -fsSL https://chatgpt.com/codex/install.sh -o /tmp/i.sh &&"
+      warn "       CODEX_HOME=\"\$CODEX_STANDALONE_HOME\" sh /tmp/i.sh"
+      warn ""
+      ;;
+  esac
+
   # The `gh` on PATH must be the shim, not the real thing.
   case "$(command -v gh 2>/dev/null || true)" in
     /usr/local/share/agentbox/bin/gh) : ;;
@@ -238,6 +257,8 @@ check_host_bleed || true   # at create/start time the proxy socket does not
 GH_READY=0
 TOKEN_KIND="none"
 TOKEN_REPOS=""
+TOKEN_SCOPE=""
+ORIGIN_REPO=""
 TOKEN_BROAD=0
 BROAD_REASON=""
 if gh auth status >/dev/null 2>&1; then
@@ -278,30 +299,60 @@ if gh auth status >/dev/null 2>&1; then
                   BROAD_REASON="it is a classic token, which reaches every repo on your account" ;;
   esac
 
-  # How many repositories the token can actually reach: being fine-grained says
-  # nothing about how many repos you selected when you created it, and a token
-  # granted three looks exactly like a token granted one.
+  # What the token reaches that MATTERS: repositories it can WRITE to, and
+  # PRIVATE repositories it can read. Being fine-grained says nothing about how
+  # many repos you selected, and a token granted three looks exactly like a
+  # token granted one — so ask GitHub.
   #
-  # Failing to answer is ALSO a stop. `gh auth status` already reached GitHub a
-  # few lines up, so a failure here does not mean "you are offline" — being
-  # offline leaves GH_READY=0 and the box comes up unauthenticated, which is
-  # safe. It means a working token whose scope is unknown, and unknown scope is
-  # not something to point an unattended agent at.
-  TOKEN_REPOS="$(gh api 'user/repos?per_page=100' -q '.[].full_name' 2>/dev/null | wc -l | tr -d ' ')"
-  [ "$TOKEN_REPOS" = 0 ] && TOKEN_REPOS=""
-  if [ -z "$TOKEN_REPOS" ]; then
+  # Public read is deliberately NOT counted. A fine-grained token "always
+  # include[s] read-only access to all public repositories on GitHub" (GitHub's
+  # own words), so a plain repository count rejects a perfectly-scoped token on
+  # any account that owns a public repo. That access is also the one thing this
+  # box explicitly accepts: egress is open, so every public repo is reachable
+  # regardless of the token.
+  #
+  # Failing to answer is a stop. `gh auth status` already reached GitHub a few
+  # lines up, so a failure here does not mean "you are offline" — being offline
+  # leaves GH_READY=0 and the box comes up unauthenticated, which is safe. It
+  # means a working token whose scope is unknown, and unknown scope is not
+  # something to point an unattended agent at.
+  if repos_json="$(gh api 'user/repos?per_page=100' 2>/dev/null)"; then
+    TOKEN_SCOPE="$(printf '%s' "$repos_json" \
+      | jq -r '.[] | select(.private == true or .permissions.push == true) | .full_name' 2>/dev/null \
+      | sort -u)"
+    TOKEN_REPOS="$(printf '%s\n' "$TOKEN_SCOPE" | grep -c . || true)"
+
+    # Anything in that set other than the repo we are actually working on.
+    origin_url="$(git -C "$WORKSPACE" remote get-url origin 2>/dev/null || true)"
+    ORIGIN_REPO="$(printf '%s' "$origin_url" \
+      | sed -E 's#^(https?://[^/]+/|git@[^:]+:|ssh://[^/]+/)##; s#\.git$##')"
+    if [ -n "$ORIGIN_REPO" ]; then
+      extra="$(printf '%s\n' "$TOKEN_SCOPE" | grep -vxF "$ORIGIN_REPO" | grep -c . || true)"
+    else
+      # No GitHub origin to compare against; one writable repo is still fine.
+      extra="$(( TOKEN_REPOS > 1 ? TOKEN_REPOS - 1 : 0 ))"
+    fi
+
+    if [ "$extra" -gt 0 ] 2>/dev/null; then
+      TOKEN_BROAD=1
+      BROAD_REASON="${BROAD_REASON:-it can write to, or privately read, $TOKEN_REPOS repositories${ORIGIN_REPO:+ rather than just $ORIGIN_REPO}}"
+    elif [ "$TOKEN_REPOS" = 0 ]; then
+      warn ""
+      warn "  !! agentbox: this token cannot write to any repository, including this"
+      warn "     one. Pushing a branch and opening a PR will fail. Check that you"
+      warn "     granted Contents: Read and write, and Pull requests: Read and write."
+      warn ""
+    fi
+  else
     TOKEN_BROAD=1
     BROAD_REASON="${BROAD_REASON:-its scope could not be verified — asking GitHub which repositories it reaches failed, even though the token itself authenticated}"
-  elif [ "$TOKEN_REPOS" -gt 1 ] 2>/dev/null; then
-    TOKEN_BROAD=1
-    BROAD_REASON="${BROAD_REASON:-it reaches $TOKEN_REPOS repositories, not just this one}"
   fi
 
   if [ "$TOKEN_BROAD" = 1 ]; then
     if [ "${AGENTBOX_ALLOW_BROAD_TOKEN:-0}" = "1" ]; then
       warn ""
       warn "  !! agentbox: continuing with a broad token because"
-      warn "     AGENTBOX_ALLOW_BROAD_TOKEN=1 ($TOKEN_KIND, reaches ${TOKEN_REPOS:-?} repos)."
+      warn "     AGENTBOX_ALLOW_BROAD_TOKEN=1 ($TOKEN_KIND, writes to ${TOKEN_REPOS:-?} repos)."
       warn "     This container is NOT limited to this repository."
       warn ""
     else
@@ -337,7 +388,11 @@ fi
 CLAUDE_DIR="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 CODEX_DIR="${CODEX_HOME:-$HOME/.codex}"
 must mkdir -p "$CLAUDE_DIR" "$CODEX_DIR"
-SEED_STAMP="$CLAUDE_DIR/.agentbox-seeded"
+# One stamp per agent, each inside that agent's own volume. A single shared
+# stamp would mean that recreating just one volume left its agent unseeded,
+# because the other volume still carried the "already done" marker.
+CLAUDE_STAMP="$CLAUDE_DIR/.agentbox-seeded"
+CODEX_STAMP="$CODEX_DIR/.agentbox-seeded"
 
 seed_claude() {
   local f="$CLAUDE_DIR/settings.json"
@@ -362,9 +417,14 @@ JSON
   printf '%s\n' "$merged" > "$f"
 }
 
-if [ ! -e "$SEED_STAMP" ]; then
+if [ ! -e "$CLAUDE_STAMP" ]; then
   seed_claude || die "could not seed $CLAUDE_DIR/settings.json"
+  : > "$CLAUDE_STAMP" || die "could not write $CLAUDE_STAMP"
+  say "[agentbox] Put Claude Code in bypass mode (one time; edit"
+  say "[agentbox] $CLAUDE_DIR/settings.json freely from here)."
+fi
 
+if [ ! -e "$CODEX_STAMP" ]; then
   if [ ! -s "$CODEX_DIR/config.toml" ]; then
     cat > "$CODEX_DIR/config.toml" <<'TOML' || die "could not seed $CODEX_DIR/config.toml"
 # agentbox defaults. Codex runs unsandboxed here because the container is the
@@ -373,10 +433,9 @@ approval_policy = "never"
 sandbox_mode = "danger-full-access"
 TOML
   fi
-
-  : > "$SEED_STAMP" || die "could not write $SEED_STAMP"
-  say "[agentbox] Put Claude Code and Codex in bypass mode (one time; edit"
-  say "[agentbox] ~/.claude/settings.json and ~/.codex/config.toml freely from here)."
+  : > "$CODEX_STAMP" || die "could not write $CODEX_STAMP"
+  say "[agentbox] Put Codex in bypass mode (one time; edit"
+  say "[agentbox] $CODEX_DIR/config.toml freely from here)."
 fi
 
 # ---------------------------------------------------------------------------
@@ -448,7 +507,7 @@ if [ "$QUIET" = 0 ]; then
 
     repo        $WORKSPACE
     commits as  $(git config --global user.name) <$(git config --global user.email)>
-    github      $(gh api user -q .login 2>/dev/null || echo '?') - $TOKEN_KIND token, reaches ${TOKEN_REPOS:-?} repo(s)
+    github      $(gh api user -q .login 2>/dev/null || echo '?') - $TOKEN_KIND token, writes to ${TOKEN_REPOS:-?} repo(s)
     protected   ${AGENTBOX_PROTECTED_BRANCHES:-<none>}   (push blocked)
     merges      $merges
 
