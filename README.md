@@ -106,8 +106,8 @@ only stopping the agent (or using the CLI) actually ends it.
   the container can reach `host.docker.internal` — including a stack running on
   your host. Real network control needs an egress proxy or a VM, not a flag in a
   JSON file. It also means the token's scope only limits **authenticated**
-  access: any *public* repo on GitHub stays clonable, as it is from any machine on the
-  internet. That is a deliberate, accepted position here — the boundary this box
+  access: any *public* repo on GitHub stays clonable, as it is from any machine
+  on the internet. That is a deliberate, accepted position here — the boundary this box
   defends is your private code and your credentials, not the public internet.
 - **The agents are rolling-latest.** The base image is tag-pinned and the
   `github-cli` feature is digest-pinned in `devcontainer-lock.json`, but the
@@ -228,7 +228,7 @@ devcontainer exec --workspace-folder . bash
 This is the load-bearing part of the whole setup: it is what "cannot access my
 other repos" actually rests on. Use a **fine-grained** token, never a classic
 one — a classic token with the `repo` scope reaches every repository you own.
-(`setup.sh` warns loudly if it finds one.)
+(`setup.sh` refuses to finish if it finds one.)
 
 Create it at
 **<https://github.com/settings/personal-access-tokens/new>**:
@@ -254,8 +254,14 @@ lifecycle command. That is deliberate: this scope is the boundary the whole box
 rests on, and a warning scrolled past in a terminal is not a boundary. If a
 wider token is genuinely what you want, set
 `"AGENTBOX_ALLOW_BROAD_TOKEN": "1"` in `containerEnv` and it downgrades to a
-warning. (If the reach check cannot reach GitHub, it says nothing rather than
-guessing.)
+warning.
+
+**Unverifiable scope is also a stop.** If the token authenticates but GitHub
+will not say which repositories it reaches, the run fails the same way. Being
+*offline* is a different case and is not punished: `gh auth status` fails first,
+so the box comes up unauthenticated, which is safe. What fails is a working
+token whose scope cannot be established — and that is exactly the state you do
+not want an unattended agent running in.
 
 Note that "Pull requests: write" is also what lets a token merge, and "Contents:
 write" is what lets it push — GitHub has no permission that separates *push a
@@ -377,7 +383,7 @@ All of it is `containerEnv` in `.devcontainer/devcontainer.json`:
 |---|---|---|
 | `AGENTBOX_PROTECTED_BRANCHES` | `main master` | Branches `pre-push` refuses. Space separated; `""` disables the hook. |
 | `AGENTBOX_ALLOW_MERGE` | `0` | `1` lets `gh pr merge` through. Also works per-command: `AGENTBOX_ALLOW_MERGE=1 gh pr merge 12`. |
-| `AGENTBOX_ALLOW_BROAD_TOKEN` | unset (`0`) | `1` downgrades the broad-token hard stop to a warning. Without it, a classic/OAuth token, or a fine-grained one reaching several repos, fails the lifecycle command. |
+| `AGENTBOX_ALLOW_BROAD_TOKEN` | unset (`0`) | `1` downgrades the broad-token hard stop to a warning. Without it, a classic/OAuth token, a fine-grained one reaching several repos, or one whose scope GitHub will not confirm, fails the lifecycle command. |
 | `AGENTBOX_GIT_NAME` / `AGENTBOX_GIT_EMAIL` | unset | Pin the commit identity instead of deriving it from the token's account. |
 | `GIT_CONFIG_COUNT` / `KEY_n` / `VALUE_n` | `core.hooksPath` + a credential-helper reset | Git reads these *after* every config file, so they beat the system config, a host `~/.gitconfig` your editor copied in, and the repo's own `.git/config`. Index 0 is the push guard; 1 and 2 reset the credential chain and leave only gh's repo-scoped token. **Do not delete the block** — if the repo uses **husky**, point `VALUE_0` at its hooks dir instead (you lose the push guard; `setup.sh` warns when it is not active). |
 | `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | volume paths | Keep every agent file inside the persistent volumes. Don't change without changing the mounts. |

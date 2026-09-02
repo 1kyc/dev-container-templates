@@ -95,13 +95,28 @@ RUN curl -fsSL https://claude.ai/install.sh -o /tmp/install-claude.sh \
 # spawns this same Rust binary; using it would drag a ~1.5 GB language image in
 # to launch a static executable.) CODEX_NON_INTERACTIVE because a build has no
 # TTY to prompt at.
+#
+# CODEX_HOME is overridden FOR THE INSTALL ONLY. The installer unpacks ~320 MB
+# into $CODEX_HOME/packages/standalone and symlinks ~/.local/bin/codex at it —
+# and $CODEX_HOME at runtime is ~/.codex, which is a named VOLUME. Installing
+# there would mean:
+#   * ~320 MB copied into every per-repo volume (volumes are not shared between
+#     images the way layers are, so that cost multiplies by repository), and
+#   * a volume that already has content shadows the image's copy, leaving
+#     `codex: command not found` — which is what every existing box would get
+#     on its next rebuild, and what makes CODEX_VERSION silently stop working.
+# So the program lives on the image at ~/.local/share/codex, and the volume at
+# ~/.codex keeps only what should persist: config.toml, auth.json, history and
+# sessions.
 ARG CODEX_VERSION=latest
+ENV CODEX_STANDALONE_HOME=/home/$USERNAME/.local/share/codex
 RUN curl -fsSL https://chatgpt.com/codex/install.sh -o /tmp/install-codex.sh \
  && if [ "$CODEX_VERSION" = "latest" ]; then \
-      CODEX_NON_INTERACTIVE=1 sh /tmp/install-codex.sh; \
+      CODEX_HOME="$CODEX_STANDALONE_HOME" CODEX_NON_INTERACTIVE=1 sh /tmp/install-codex.sh; \
     else \
-      CODEX_NON_INTERACTIVE=1 sh /tmp/install-codex.sh --release "$CODEX_VERSION"; \
+      CODEX_HOME="$CODEX_STANDALONE_HOME" CODEX_NON_INTERACTIVE=1 sh /tmp/install-codex.sh --release "$CODEX_VERSION"; \
     fi \
- && rm /tmp/install-codex.sh
+ && rm /tmp/install-codex.sh \
+ && test ! -e /home/$USERNAME/.codex/packages   # the volume mount point must stay empty
 
 CMD ["bash"]
