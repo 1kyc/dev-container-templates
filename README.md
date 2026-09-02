@@ -107,8 +107,9 @@ only stopping the agent (or using the CLI) actually ends it.
   your host. Real network control needs an egress proxy or a VM, not a flag in a
   JSON file. It also means the token's scope only limits **authenticated**
   access: any *public* repo on GitHub stays clonable, as it is from any machine
-  on the internet. That is a deliberate, accepted position here — the boundary this box
-  defends is your private code and your credentials, not the public internet.
+  on the internet. That is a deliberate, accepted position here — the boundary
+  this box defends is your private code and your credentials, not the public
+  internet.
 - **The agents are rolling-latest.** The base image is tag-pinned and the
   `github-cli` feature is digest-pinned in `devcontainer-lock.json`, but the
   agents are not: the build runs whatever Claude and Codex ship that day, so a
